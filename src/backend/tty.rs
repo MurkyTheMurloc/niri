@@ -34,7 +34,7 @@ use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiFrame, MultiRenderer};
-use smithay::backend::renderer::{DebugFlags, ImportDma, ImportEgl, RendererSuper};
+use smithay::backend::renderer::{DebugFlags, ImportDma, ImportEgl, Renderer, RendererSuper};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{self, UdevBackend, UdevEvent};
@@ -1865,6 +1865,27 @@ impl Tty {
             .single_renderer(&self.primary_render_node)
             .ok()?;
         Some(f(renderer.as_gles_renderer()))
+    }
+
+    pub fn cleanup_texture_cache(&mut self) {
+        if let Ok(mut renderer) = self.gpu_manager.single_renderer(&self.primary_render_node) {
+            if let Err(err) = renderer.cleanup_texture_cache() {
+                warn!("error cleaning up primary texture cache: {err:?}");
+            }
+        }
+        let extra_nodes: Vec<DrmNode> = self
+            .devices
+            .values()
+            .filter_map(|dev| dev.render_node)
+            .filter(|node| *node != self.primary_render_node)
+            .collect();
+        for node in extra_nodes {
+            if let Ok(mut renderer) = self.gpu_manager.single_renderer(&node) {
+                if let Err(err) = renderer.cleanup_texture_cache() {
+                    warn!("error cleaning up texture cache for {node}: {err:?}");
+                }
+            }
+        }
     }
 
     pub fn primary_render_node(&mut self) -> Option<DrmNode> {

@@ -438,6 +438,8 @@ pub struct Niri {
     pub keyboard_layout_dirty: bool,
     /// Whether any mapped window currently has `is_window_cast_target = true`.
     pub any_window_cast_target: bool,
+    /// Whether dead GL textures / client buffers should be pruned from renderer caches when idle.
+    pub texture_cleanup_needed: bool,
     pub pointer_inside_hot_corner: bool,
     pub pointer_constraint_position_hint: Option<Point<f64, Logical>>,
     pub tablet_cursor_location: Option<Point<f64, Logical>>,
@@ -2395,6 +2397,19 @@ impl State {
     }
 
     pub fn store_unmap_snapshot(&mut self, window: &Window, output: Option<&Output>) {
+        // Skip offscreen unmap snapshot & xray rendering when close animations are disabled
+        // or the window is completely off-screen / on an inactive workspace.
+        let close_anim_off = {
+            let config = self.niri.config.borrow();
+            config.animations.off || config.animations.window_close.anim.off
+        };
+        if close_anim_off {
+            return;
+        }
+        if !self.niri.layout.should_snapshot_for_close(window) {
+            return;
+        }
+
         // The unmapping tile may have an xray background, in which case we will render xray
         // elements, so they need to be updated.
         self.niri.update_xray_render_elements(output);
@@ -2881,6 +2896,12 @@ impl Niri {
                 Timer::from_duration(Duration::from_secs(1)),
                 |_, _, state| {
                     let throttle_fps = state.niri.send_throttle_frame_callbacks();
+                    if state.niri.texture_cleanup_needed
+                        && !state.niri.layout.are_animations_ongoing(None)
+                    {
+                        state.niri.texture_cleanup_needed = false;
+                        state.backend.cleanup_texture_cache();
+                    }
                     // Keep this timer running at least once a second.
                     let secs = 1. / f64::max(throttle_fps, 1.);
                     TimeoutAction::ToDuration(Duration::from_secs_f64(secs))
@@ -3050,6 +3071,7 @@ impl Niri {
             pointer_contents_updated_this_iteration: false,
             keyboard_layout_dirty: true,
             any_window_cast_target: false,
+            texture_cleanup_needed: false,
             pointer_inside_hot_corner: false,
             pointer_constraint_position_hint: None,
             tablet_cursor_location: None,
@@ -4680,7 +4702,11 @@ impl Niri {
     pub fn advance_animations(&mut self) {
         let _span = tracy_client::span!("Niri::advance_animations");
 
+        let was_animating = self.layout.are_animations_ongoing(None);
         self.layout.advance_animations();
+        if was_animating && !self.layout.are_animations_ongoing(None) {
+            self.texture_cleanup_needed = true;
+        }
         self.config_error_notification.advance_animations();
         self.exit_confirm_dialog.advance_animations();
         self.screenshot_ui.advance_animations();
@@ -4690,6 +4716,7 @@ impl Niri {
             if let Some(transition) = &mut state.screen_transition {
                 if transition.is_done() {
                     state.screen_transition = None;
+                    self.texture_cleanup_needed = true;
                 }
             }
         }

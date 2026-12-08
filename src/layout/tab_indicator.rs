@@ -154,6 +154,15 @@ impl TabIndicator {
         })
     }
 
+    pub fn clear(&mut self) {
+        if !self.shader_locs.is_empty() {
+            self.shader_locs.clear();
+        }
+        if !self.shaders.is_empty() {
+            self.shaders.clear();
+        }
+    }
+
     pub fn update_render_elements(
         &mut self,
         enabled: bool,

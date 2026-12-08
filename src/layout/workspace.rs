@@ -1753,6 +1753,13 @@ impl<W: LayoutElement> Workspace<W> {
         ) || self.fullscreen_window_above_top_layer().is_none()
     }
 
+    pub fn is_window_visible_for_close(&self, window: &W::Id, in_overview: bool) -> bool {
+        if in_overview || self.floating.has_window(window) {
+            return true;
+        }
+        self.scrolling.is_window_visible_for_close(window)
+    }
+
     pub fn store_unmap_snapshot_if_empty(
         &mut self,
         renderer: &mut GlesRenderer,

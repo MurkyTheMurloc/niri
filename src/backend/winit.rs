@@ -324,6 +324,12 @@ impl Winit {
         Some(f(self.backend.renderer()))
     }
 
+    pub fn cleanup_texture_cache(&mut self) {
+        if let Err(err) = self.backend.renderer().cleanup_texture_cache() {
+            warn!("error cleaning up winit texture cache: {err:?}");
+        }
+    }
+
     pub fn primary_render_node(&mut self) -> Option<DrmNode> {
         self.render_node
     }

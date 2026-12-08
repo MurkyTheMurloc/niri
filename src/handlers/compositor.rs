@@ -527,6 +527,8 @@ impl CompositorHandler for State {
         if let Some(hook) = self.niri.dmabuf_pre_commit_hook.remove(surface) {
             remove_pre_commit_hook(surface, &hook);
         }
+
+        self.niri.texture_cleanup_needed = true;
     }
 }
 

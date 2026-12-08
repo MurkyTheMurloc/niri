@@ -4827,6 +4827,35 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    pub fn should_snapshot_for_close(&self, window: &W::Id) -> bool {
+        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+            if move_.tile.window().id() == window {
+                return true;
+            }
+        }
+
+        let MonitorSet::Normal { monitors, .. } = &self.monitor_set else {
+            return false;
+        };
+
+        let in_overview = self.overview_progress.is_some();
+        for mon in monitors {
+            for (ws_idx, ws) in mon.workspaces.iter().enumerate() {
+                if ws.has_window(window) {
+                    if !in_overview
+                        && mon.workspace_switch.is_none()
+                        && ws_idx != mon.active_workspace_idx
+                    {
+                        return false;
+                    }
+                    return ws.is_window_visible_for_close(window, in_overview);
+                }
+            }
+        }
+
+        false
+    }
+
     pub fn store_unmap_snapshot(
         &mut self,
         renderer: &mut GlesRenderer,

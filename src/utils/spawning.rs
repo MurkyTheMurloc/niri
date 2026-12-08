@@ -169,6 +169,14 @@ fn prepare_command(
     process.env_remove("NOTIFY_SOCKET");
     process.env_remove("NOTIFY_FD");
 
+    // Strip compositor-only glibc malloc tuning set by niri.service so spawned apps keep default arenas.
+    if env::var_os("NIRI_MALLOC_TUNED").is_some() {
+        process.env_remove("NIRI_MALLOC_TUNED");
+        process.env_remove("MALLOC_ARENA_MAX");
+        process.env_remove("MALLOC_MMAP_THRESHOLD_");
+        process.env_remove("MALLOC_TRIM_THRESHOLD_");
+    }
+
     // Set DISPLAY if needed.
     let display = CHILD_DISPLAY.read().unwrap();
     if let Some(display) = &*display {

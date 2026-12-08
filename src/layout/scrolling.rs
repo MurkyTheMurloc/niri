@@ -1553,6 +1553,23 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
     }
 
+    pub fn is_window_visible_for_close(&self, window: &W::Id) -> bool {
+        const HORIZONTAL_CULL_MARGIN: f64 = 512.;
+        let vis_min_x = -HORIZONTAL_CULL_MARGIN;
+        let vis_max_x = self.view_size.w + HORIZONTAL_CULL_MARGIN;
+
+        for (col, col_pos) in self.columns_with_render_positions() {
+            if let Some(tile_idx) = col.tiles.iter().position(|t| t.window().id() == window) {
+                if col.display_mode == ColumnDisplay::Tabbed && tile_idx != col.active_tile_idx {
+                    return false;
+                }
+                let col_right = col_pos.x + col.width();
+                return col_right >= vis_min_x && col_pos.x <= vis_max_x;
+            }
+        }
+        false
+    }
+
     fn start_close_animation_for_tile(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -1561,6 +1578,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
     ) {
+        if self.options.animations.off || self.options.animations.window_close.anim.off {
+            return;
+        }
+
         let anim = Animation::new(
             self.clock.clone(),
             0.,
@@ -4276,7 +4297,17 @@ impl<W: LayoutElement> Column<W> {
             tile.update_render_elements(is_active, tile_view_rect);
         }
 
+        // Hide the tab indicator in fullscreen. If you have it configured to overlap the window,
+        // you don't want that to happen in fullscreen. Also, laying things out correctly when the
+        // tab indicator is within the column and the column goes fullscreen, would require too
+        // many changes to the code for too little benefit (it's mostly invisible anyway).
+        let enabled = self.display_mode == ColumnDisplay::Tabbed && self.sizing_mode().is_normal();
         let config = self.tab_indicator.config();
+        if !enabled || config.off || (config.hide_when_single_tab && self.tiles.len() <= 1) {
+            self.tab_indicator.clear();
+            return;
+        }
+
         let offsets = self.tile_offsets_iter(self.data.iter().copied());
         let tabs = zip(&self.tiles, offsets)
             .enumerate()
@@ -4286,12 +4317,6 @@ impl<W: LayoutElement> Column<W> {
                 let tile_pos = tile_off + tile.render_offset();
                 TabInfo::from_tile(tile, tile_pos, is_active, is_urgent, &config)
             });
-
-        // Hide the tab indicator in fullscreen. If you have it configured to overlap the window,
-        // you don't want that to happen in fullscreen. Also, laying things out correctly when the
-        // tab indicator is within the column and the column goes fullscreen, would require too
-        // many changes to the code for too little benefit (it's mostly invisible anyway).
-        let enabled = self.display_mode == ColumnDisplay::Tabbed && self.sizing_mode().is_normal();
 
         self.tab_indicator.update_render_elements(
             enabled,

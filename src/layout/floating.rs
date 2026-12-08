@@ -617,6 +617,10 @@ impl<W: LayoutElement> FloatingSpace<W> {
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
     ) {
+        if self.options.animations.off || self.options.animations.window_close.anim.off {
+            return;
+        }
+
         let anim = Animation::new(
             self.clock.clone(),
             0.,

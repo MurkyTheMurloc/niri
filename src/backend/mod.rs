@@ -84,6 +84,15 @@ impl Backend {
         }
     }
 
+    pub fn cleanup_texture_cache(&mut self) {
+        let _span = tracy_client::span!("Backend::cleanup_texture_cache");
+        match self {
+            Backend::Tty(tty) => tty.cleanup_texture_cache(),
+            Backend::Winit(winit) => winit.cleanup_texture_cache(),
+            Backend::Headless(_) => (),
+        }
+    }
+
     /// DRM render node of the primary renderer, if it has one.
     ///
     /// This is the node clients should allocate dma-bufs on for the primary renderer to import
