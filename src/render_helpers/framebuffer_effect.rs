@@ -326,7 +326,7 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                     return Err(GlesError::BlitError);
                 }
 
-                Ok(())
+                Ok::<(), GlesError>(())
             })??;
 
             // If blur is off, use the unblurred texture.
