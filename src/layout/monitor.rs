@@ -88,7 +88,7 @@ pub struct Monitor<W: LayoutElement> {
     /// Configurable properties of the layout.
     pub(super) options: Rc<Options>,
     /// Layout config overrides for this monitor.
-    layout_config: Option<niri_config::LayoutPart>,
+    layout_config: Option<Box<niri_config::LayoutPart>>,
 }
 
 #[derive(Debug)]
@@ -298,8 +298,9 @@ impl<W: LayoutElement> Monitor<W> {
         base_options: Rc<Options>,
         layout_config: Option<LayoutPart>,
     ) -> Self {
+        let layout_config = layout_config.map(Box::new);
         let options =
-            Rc::new(Options::clone(&base_options).with_merged_layout(layout_config.as_ref()));
+            Rc::new(Options::clone(&base_options).with_merged_layout(layout_config.as_deref()));
 
         let scale = output.current_scale();
         let view_size = output_size(&output);
@@ -1107,7 +1108,9 @@ impl<W: LayoutElement> Monitor<W> {
             .and_then(|hint| hint.workspace.existing_id());
 
         for ws in &mut self.workspaces {
-            ws.update_render_elements(is_active, RenderLayer::MovingBetweenWorkspaces);
+            if ws.has_moving_between_workspaces() {
+                ws.update_render_elements(is_active, RenderLayer::MovingBetweenWorkspaces);
+            }
         }
 
         for (ws, geo) in self.workspaces_with_render_geo_mut(true) {
@@ -1200,7 +1203,7 @@ impl<W: LayoutElement> Monitor<W> {
 
     pub fn update_config(&mut self, base_options: Rc<Options>) {
         let options =
-            Rc::new(Options::clone(&base_options).with_merged_layout(self.layout_config.as_ref()));
+            Rc::new(Options::clone(&base_options).with_merged_layout(self.layout_config.as_deref()));
 
         if self.options.layout.empty_workspace_above_first
             != options.layout.empty_workspace_above_first
@@ -1226,11 +1229,11 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub fn update_layout_config(&mut self, layout_config: Option<niri_config::LayoutPart>) -> bool {
-        if self.layout_config == layout_config {
+        if self.layout_config.as_deref() == layout_config.as_ref() {
             return false;
         }
 
-        self.layout_config = layout_config;
+        self.layout_config = layout_config.map(Box::new);
         self.update_config(self.base_options.clone());
 
         true
@@ -1724,12 +1727,24 @@ impl<W: LayoutElement> Monitor<W> {
             )
         };
 
+        let any_floating_moving = self
+            .workspaces
+            .iter()
+            .any(Workspace::has_floating_moving_between_workspaces);
+        let any_scrolling_moving = self
+            .workspaces
+            .iter()
+            .any(Workspace::has_scrolling_moving_between_workspaces);
+
         // Draw in passes for correct Z ordering during window movement between workspaces:
         // - floating windows moving between workspaces
         // - normal floating windows
         // - scrolling windows moving between workspaces
         // - normal scrolling windows
         for pass in 0..4 {
+            if (pass == 0 && !any_floating_moving) || (pass == 2 && !any_scrolling_moving) {
+                continue;
+            }
             // Don't cull when drawing windows moving between workspaces so that windows moving to
             // workspaces off-screen will still render.
             let cull = matches!(pass, 1 | 3);
@@ -2133,7 +2148,7 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub fn layout_config(&self) -> Option<&niri_config::LayoutPart> {
-        self.layout_config.as_ref()
+        self.layout_config.as_deref()
     }
 
     #[cfg(test)]
@@ -2141,7 +2156,7 @@ impl<W: LayoutElement> Monitor<W> {
         use approx::assert_abs_diff_eq;
 
         let options =
-            Options::clone(&self.base_options).with_merged_layout(self.layout_config.as_ref());
+            Options::clone(&self.base_options).with_merged_layout(self.layout_config.as_deref());
         assert_eq!(&*self.options, &options);
 
         assert!(

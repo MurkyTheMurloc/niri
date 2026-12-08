@@ -193,9 +193,17 @@ fn prepare_command(
         process.env("DESKTOP_STARTUP_ID", token.as_str());
     }
 
+    // Capture rlimit values into plain Copy locals before pre_exec so the post-fork
+    // closure never touches potentially non-lock-free atomics (async-signal-safe).
+    let rlim_cur = ORIGINAL_NOFILE_RLIMIT_CUR.load(Ordering::SeqCst);
+    let rlim_max = ORIGINAL_NOFILE_RLIMIT_MAX.load(Ordering::SeqCst);
+
     unsafe {
-        process.pre_exec(|| {
-            restore_nofile_rlimit();
+        process.pre_exec(move || {
+            if rlim_cur != 0 {
+                let rlim = rlimit { rlim_cur, rlim_max };
+                setrlimit(RLIMIT_NOFILE, &rlim);
+            }
             crate::utils::signals::unblock_all()
         });
     }

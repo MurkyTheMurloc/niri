@@ -370,6 +370,9 @@ pub struct Layout<W: LayoutElement> {
     overview_open: bool,
     /// The overview zoom progress.
     overview_progress: Option<OverviewProgress>,
+    /// Window IDs that currently have an unmap snapshot stored, so `clear_unmap_snapshot`
+    /// returns in O(1) without scanning all workspaces on every toplevel commit.
+    unmap_snapshot_ids: Vec<W::Id>,
     /// Configurable properties of the layout.
     options: Rc<Options>,
 }
@@ -727,6 +730,7 @@ impl<W: LayoutElement> Layout<W> {
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
             overview_progress: None,
+            unmap_snapshot_ids: Vec::new(),
             options: Rc::new(options),
         }
     }
@@ -752,6 +756,7 @@ impl<W: LayoutElement> Layout<W> {
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
             overview_progress: None,
+            unmap_snapshot_ids: Vec::new(),
             options: opts,
         }
     }
@@ -1155,6 +1160,9 @@ impl<W: LayoutElement> Layout<W> {
         window: &W::Id,
         transaction: Transaction,
     ) -> Option<RemovedTile<W>> {
+        if let Some(pos) = self.unmap_snapshot_ids.iter().position(|id| id == window) {
+            self.unmap_snapshot_ids.swap_remove(pos);
+        }
         if let Some(state) = &self.interactive_move {
             match state {
                 InteractiveMoveState::Starting { window_id, .. } => {
@@ -4828,6 +4836,10 @@ impl<W: LayoutElement> Layout<W> {
     ) {
         let _span = tracy_client::span!("Layout::store_unmap_snapshot");
 
+        if !self.unmap_snapshot_ids.contains(window) {
+            self.unmap_snapshot_ids.push(window.clone());
+        }
+
         let zoom = self.overview_zoom();
 
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
@@ -4885,6 +4897,14 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn clear_unmap_snapshot(&mut self, window: &W::Id) {
+        if self.unmap_snapshot_ids.is_empty() {
+            return;
+        }
+        let Some(pos) = self.unmap_snapshot_ids.iter().position(|id| id == window) else {
+            return;
+        };
+        self.unmap_snapshot_ids.swap_remove(pos);
+
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if move_.tile.window().id() == window {
                 let _ = move_.tile.take_unmap_snapshot();

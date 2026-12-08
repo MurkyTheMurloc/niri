@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use glam::{Mat3, Vec2};
@@ -20,7 +19,9 @@ use crate::render_helpers::renderer::AsGlesFrame as _;
 #[derive(Debug, Clone)]
 pub struct ShadowRenderElement {
     inner: ShaderRenderElement,
-    params: Parameters,
+    // Boxed behind Option<Rc<...>> so cloning into per-frame RenderElement Vecs is 8 B + refcount
+    // instead of copying ~144 B of dirty-check metadata per element.
+    params: Option<Rc<Parameters>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,21 +52,22 @@ impl ShadowRenderElement {
         alpha: f32,
     ) -> Self {
         let inner = ShaderRenderElement::empty(ProgramType::Shadow, Kind::Unspecified);
+        let params = Parameters {
+            size,
+            geometry,
+            color,
+            sigma,
+            corner_radius,
+            scale,
+            alpha,
+            window_geometry,
+            window_corner_radius,
+        };
         let mut rv = Self {
             inner,
-            params: Parameters {
-                size,
-                geometry,
-                color,
-                sigma,
-                corner_radius,
-                scale,
-                alpha,
-                window_geometry,
-                window_corner_radius,
-            },
+            params: None,
         };
-        rv.update_inner();
+        rv.update_inner(&params);
         rv
     }
 
@@ -73,17 +75,7 @@ impl ShadowRenderElement {
         let inner = ShaderRenderElement::empty(ProgramType::Shadow, Kind::Unspecified);
         Self {
             inner,
-            params: Parameters {
-                size: Default::default(),
-                geometry: Default::default(),
-                color: Default::default(),
-                sigma: 0.,
-                corner_radius: Default::default(),
-                scale: 1.,
-                alpha: 1.,
-                window_geometry: Default::default(),
-                window_corner_radius: Default::default(),
-            },
+            params: None,
         }
     }
 
@@ -114,15 +106,19 @@ impl ShadowRenderElement {
             window_geometry,
             window_corner_radius,
         };
-        if self.params == params {
+        if self.params.as_deref() == Some(&params) {
             return;
         }
 
-        self.params = params;
-        self.update_inner();
+        if let Some(rc) = self.params.as_mut().and_then(Rc::get_mut) {
+            *rc = params;
+        } else {
+            self.params = Some(Rc::new(params));
+        }
+        self.update_inner(&params);
     }
 
-    fn update_inner(&mut self) {
+    fn update_inner(&mut self, params: &Parameters) {
         let Parameters {
             size,
             geometry,
@@ -133,7 +129,7 @@ impl ShadowRenderElement {
             scale,
             window_geometry,
             window_corner_radius,
-        } = self.params;
+        } = *params;
 
         let area_size = Vec2::new(size.w as f32, size.h as f32);
 
@@ -168,7 +164,7 @@ impl ShadowRenderElement {
                     <[f32; 4]>::from(window_corner_radius),
                 ),
             ]),
-            HashMap::new(),
+            None,
         );
     }
 

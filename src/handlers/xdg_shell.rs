@@ -988,6 +988,17 @@ impl XdgDecorationHandler for State {
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
         });
+
+        // Per xdg-decoration-unstable-v1 spec, if the initial configure was already sent,
+        // send a configure with the decoration mode so clients waiting for it don't hang.
+        if toplevel.is_initial_configure_sent() {
+            let surface = toplevel.wl_surface();
+            if let Some((mapped, _)) = self.niri.layout.find_window_and_output_mut(surface) {
+                mapped.set_needs_configure();
+            } else {
+                toplevel.send_configure();
+            }
+        }
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: zxdg_toplevel_decoration_v1::Mode) {
@@ -1058,6 +1069,22 @@ impl KdeDecorationHandler for State {
         &self.niri.kde_decoration_state
     }
 
+    fn new_decoration(
+        &mut self,
+        surface: &WlSurface,
+        decoration: &org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration,
+    ) {
+        // We advertise Server as the default mode, so record SSD immediately in case the
+        // client accepts the default without issuing request_mode().
+        decoration.mode(org_kde_kwin_server_decoration::Mode::Server);
+        with_states(surface, |states| {
+            let state = states
+                .data_map
+                .get_or_insert(KdeDecorationsModeState::default);
+            state.server.set(true);
+        });
+    }
+
     fn request_mode(
         &mut self,
         surface: &WlSurface,
@@ -1077,6 +1104,18 @@ impl KdeDecorationHandler for State {
             state
                 .server
                 .set(mode == org_kde_kwin_server_decoration::Mode::Server);
+        });
+    }
+
+    fn release(
+        &mut self,
+        _decoration: &org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration,
+        surface: &WlSurface,
+    ) {
+        with_states(surface, |states| {
+            if let Some(state) = states.data_map.get::<KdeDecorationsModeState>() {
+                state.server.set(false);
+            }
         });
     }
 }
@@ -1277,7 +1316,9 @@ impl State {
                                 send_scale_transform(surface, data, scale, transform);
                             });
                         }
-                        popup.send_configure().expect("initial configure failed");
+                        if let Err(err) = popup.send_configure() {
+                            warn!("error sending initial popup configure: {err:?}");
+                        }
                     }
                 }
                 // Input method popup can arbitrary change its geometry, so we need to unconstrain
@@ -1468,13 +1509,15 @@ impl State {
         let window_rules = &config.window_rules;
 
         if let Some(unmapped) = self.niri.unmapped_windows.get_mut(toplevel.wl_surface()) {
-            let new_rules = ResolvedWindowRules::compute(
-                window_rules,
-                WindowRef::Unmapped(unmapped),
-                self.niri.is_at_startup,
-            );
-            if let InitialConfigureState::Configured { rules, .. } = &mut unmapped.state {
-                *rules = new_rules;
+            if matches!(unmapped.state, InitialConfigureState::Configured { .. }) {
+                let new_rules = ResolvedWindowRules::compute(
+                    window_rules,
+                    WindowRef::Unmapped(unmapped),
+                    self.niri.is_at_startup,
+                );
+                if let InitialConfigureState::Configured { rules, .. } = &mut unmapped.state {
+                    *rules = new_rules;
+                }
             }
         } else if let Some((mapped, output)) = self
             .niri

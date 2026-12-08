@@ -135,8 +135,12 @@ impl ScreenCast {
         let session = Session::new(session_id, self.ipc_outputs.clone(), self.to_niri.clone());
         match server.at(&path, session.clone()).await {
             Ok(true) => {
-                let iface = server.interface(&path).await.unwrap();
-                self.sessions.lock().unwrap().push((session, iface));
+                let iface = server.interface(&path).await.map_err(|err| {
+                    fdo::Error::Failed(format!("error getting session interface: {err:?}"))
+                })?;
+                let mut sessions = self.sessions.lock().unwrap();
+                sessions.retain(|(s, _)| !s.stopped.load(Ordering::Relaxed));
+                sessions.push((session, iface));
             }
             Ok(false) => return Err(fdo::Error::Failed("session path already exists".to_owned())),
             Err(err) => {
@@ -177,7 +181,9 @@ impl Session {
             return;
         }
 
-        Session::closed(&ctxt).await.unwrap();
+        if let Err(err) = Session::closed(&ctxt).await {
+            warn!("error emitting ScreenCast Session.Closed signal: {err:?}");
+        }
 
         if let Err(err) = self.to_niri.send(ScreenCastToNiri::StopCast {
             session_id: self.id,
@@ -187,13 +193,17 @@ impl Session {
 
         let streams = mem::take(&mut *self.streams.lock().unwrap());
         for (_, iface) in streams.iter() {
-            server
+            if let Err(err) = server
                 .remove::<Stream, _>(iface.signal_emitter().path())
                 .await
-                .unwrap();
+            {
+                warn!("error removing ScreenCast Stream from D-Bus: {err:?}");
+            }
         }
 
-        server.remove::<Session, _>(ctxt.path()).await.unwrap();
+        if let Err(err) = server.remove::<Session, _>(ctxt.path()).await {
+            warn!("error removing ScreenCast Session from D-Bus: {err:?}");
+        }
     }
 
     async fn record_monitor(
@@ -389,7 +399,7 @@ impl Stream {
     }
 
     fn start(&self, ctxt: SignalEmitter<'static>) {
-        if self.was_started.load(Ordering::SeqCst) {
+        if self.was_started.swap(true, Ordering::SeqCst) {
             return;
         }
 

@@ -2339,6 +2339,7 @@ impl OutputAction {
     pub fn validate(&self) -> Result<(), String> {
         match self {
             OutputAction::Modeline {
+                clock,
                 hdisplay,
                 hsync_start,
                 hsync_end,
@@ -2349,6 +2350,11 @@ impl OutputAction {
                 vtotal,
                 ..
             } => {
+                ensure!(
+                    clock.is_finite() && *clock > 0.0,
+                    "pixel clock {} must be finite and > 0",
+                    clock
+                );
                 ensure!(
                     hdisplay < hsync_start,
                     "hdisplay {} must be < hsync_start {}",
@@ -2396,9 +2402,19 @@ impl OutputAction {
                     return Err("refresh rate is required for custom modes".to_string());
                 }
                 if let Some(refresh) = refresh {
-                    if *refresh <= 0. {
-                        return Err(format!("custom mode refresh rate {refresh} must be > 0"));
+                    if !refresh.is_finite() || *refresh <= 0. {
+                        return Err(format!(
+                            "custom mode refresh rate {refresh} must be finite and > 0"
+                        ));
                     }
+                }
+                Ok(())
+            }
+            OutputAction::Scale {
+                scale: ScaleToSet::Specific(scale),
+            } => {
+                if !scale.is_finite() || *scale <= 0. {
+                    return Err(format!("scale {scale} must be finite and > 0"));
                 }
                 Ok(())
             }
@@ -2479,5 +2495,38 @@ mod tests {
         );
         assert!("-".parse::<PositionChange>().is_err());
         assert!("10% ".parse::<PositionChange>().is_err());
+    }
+
+    #[test]
+    fn validate_output_action_rejects_nan_and_non_positive() {
+        assert!(OutputAction::Scale {
+            scale: ScaleToSet::Specific(f64::NAN),
+        }
+        .validate()
+        .is_err());
+        assert!(OutputAction::Scale {
+            scale: ScaleToSet::Specific(f64::INFINITY),
+        }
+        .validate()
+        .is_err());
+        assert!(OutputAction::Scale {
+            scale: ScaleToSet::Specific(0.0),
+        }
+        .validate()
+        .is_err());
+        assert!(OutputAction::Scale {
+            scale: ScaleToSet::Specific(1.5),
+        }
+        .validate()
+        .is_ok());
+        assert!(OutputAction::CustomMode {
+            mode: ConfiguredMode {
+                width: 1920,
+                height: 1080,
+                refresh: Some(f64::NAN),
+            },
+        }
+        .validate()
+        .is_err());
     }
 }

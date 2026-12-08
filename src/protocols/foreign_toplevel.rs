@@ -43,6 +43,7 @@ pub struct ForeignToplevelManagerState {
     ext_list_instances: HashSet<ExtForeignToplevelListV1>,
     wlr_management_instances: HashSet<ZwlrForeignToplevelManagerV1>,
     toplevels: HashMap<WlSurface, ToplevelData>,
+    refresh_gen: u64,
 }
 
 pub trait ForeignToplevelHandler {
@@ -61,6 +62,7 @@ struct ToplevelData {
     app_id: Option<String>,
     states: ArrayVec<u32, 3>,
     output: Option<Output>,
+    last_seen_gen: u64,
 
     ext_list_instances: HashSet<ExtForeignToplevelHandleV1>,
     wlr_management_instances: HashMap<ZwlrForeignToplevelHandleV1, Vec<WlOutput>>,
@@ -100,6 +102,7 @@ impl ForeignToplevelManagerState {
             ext_list_instances: HashSet::new(),
             wlr_management_instances: HashSet::new(),
             toplevels: HashMap::new(),
+            refresh_gen: 0,
         }
     }
 }
@@ -108,30 +111,16 @@ pub fn refresh(state: &mut State) {
     let _span = tracy_client::span!("foreign_toplevel::refresh");
 
     let protocol_state = &mut state.niri.foreign_toplevel_state;
+    protocol_state.refresh_gen = protocol_state.refresh_gen.wrapping_add(1);
+    let current_gen = protocol_state.refresh_gen;
 
-    // Handle closed windows.
-    protocol_state.toplevels.retain(|surface, data| {
-        if state.niri.layout.find_window_and_output(surface).is_some() {
-            return true;
-        }
-
-        for instance in data.ext_list_instances.iter() {
-            instance.closed();
-        }
-
-        for instance in data.wlr_management_instances.keys() {
-            instance.closed();
-        }
-
-        false
-    });
-
-    // Handle new and existing windows.
+    // Handle new and existing windows in a single O(N) pass without computing IPC WindowLayouts.
     //
     // Save the focused window for last, this way when the focus changes, we will first deactivate
     // the previous window and only then activate the newly focused window.
     let mut focused = None;
-    state.niri.layout.with_windows(|mapped, output, _, _| {
+    for (mon, mapped) in state.niri.layout.windows() {
+        let output = mon.map(|mon| mon.output());
         let toplevel = mapped.toplevel();
         let wl_surface = toplevel.wl_surface();
         with_toplevel_role_and_current(toplevel, |role, cur| {
@@ -151,10 +140,11 @@ pub fn refresh(state: &mut State) {
                     cur,
                     output,
                     false,
+                    current_gen,
                 );
             }
         });
-    });
+    }
 
     // Finally, refresh the focused window.
     if let Some((identifier, window, output)) = focused {
@@ -174,9 +164,27 @@ pub fn refresh(state: &mut State) {
                 cur,
                 output.as_ref(),
                 true,
+                current_gen,
             );
         });
     }
+
+    // Handle closed windows in O(N) using the generation counter.
+    protocol_state.toplevels.retain(|_, data| {
+        if data.last_seen_gen == current_gen {
+            return true;
+        }
+
+        for instance in data.ext_list_instances.iter() {
+            instance.closed();
+        }
+
+        for instance in data.wlr_management_instances.keys() {
+            instance.closed();
+        }
+
+        false
+    });
 }
 
 pub fn on_output_bound(state: &mut State, output: &Output, wl_output: &WlOutput) {
@@ -212,121 +220,120 @@ fn refresh_toplevel(
     current: &ToplevelState,
     output: Option<&Output>,
     has_focus: bool,
+    current_gen: u64,
 ) {
     let states = to_state_vec(&current.states, has_focus);
 
-    match protocol_state.toplevels.entry(wl_surface.clone()) {
-        Entry::Occupied(entry) => {
-            // Existing window, check if anything changed.
-            let data = entry.into_mut();
+    if let Some(data) = protocol_state.toplevels.get_mut(wl_surface) {
+        data.last_seen_gen = current_gen;
 
-            let mut new_title = None;
-            if data.title != role.title {
-                data.title.clone_from(&role.title);
-                new_title = role.title.as_deref();
+        // Existing window, check if anything changed.
+        let mut new_title = None;
+        if data.title != role.title {
+            data.title.clone_from(&role.title);
+            new_title = role.title.as_deref();
 
-                if new_title.is_none() {
-                    error!("toplevel title changed to None");
+            if new_title.is_none() {
+                error!("toplevel title changed to None");
+            }
+        }
+
+        let mut new_app_id = None;
+        if data.app_id != role.app_id {
+            data.app_id.clone_from(&role.app_id);
+            new_app_id = role.app_id.as_deref();
+
+            if new_app_id.is_none() {
+                error!("toplevel app_id changed to None");
+            }
+        }
+
+        let mut states_changed = false;
+        if data.states != states {
+            data.states = states;
+            states_changed = true;
+        }
+
+        let mut output_changed = false;
+        if data.output.as_ref() != output {
+            data.output = output.cloned();
+            output_changed = true;
+        }
+
+        let something_changed_for_ext = new_title.is_some() || new_app_id.is_some();
+        let something_changed_for_wlr =
+            new_title.is_some() || new_app_id.is_some() || states_changed || output_changed;
+
+        if something_changed_for_ext {
+            for instance in &data.ext_list_instances {
+                if let Some(new_title) = new_title {
+                    instance.title(new_title.to_owned());
                 }
-            }
-
-            let mut new_app_id = None;
-            if data.app_id != role.app_id {
-                data.app_id.clone_from(&role.app_id);
-                new_app_id = role.app_id.as_deref();
-
-                if new_app_id.is_none() {
-                    error!("toplevel app_id changed to None");
+                if let Some(new_app_id) = new_app_id {
+                    instance.app_id(new_app_id.to_owned());
                 }
+                instance.done();
             }
+        }
 
-            let mut states_changed = false;
-            if data.states != states {
-                data.states = states;
-                states_changed = true;
-            }
-
-            let mut output_changed = false;
-            if data.output.as_ref() != output {
-                data.output = output.cloned();
-                output_changed = true;
-            }
-
-            let something_changed_for_ext = new_title.is_some() || new_app_id.is_some();
-            let something_changed_for_wlr =
-                new_title.is_some() || new_app_id.is_some() || states_changed || output_changed;
-
-            if something_changed_for_ext {
-                for instance in &data.ext_list_instances {
-                    if let Some(new_title) = new_title {
-                        instance.title(new_title.to_owned());
-                    }
-                    if let Some(new_app_id) = new_app_id {
-                        instance.app_id(new_app_id.to_owned());
-                    }
-                    instance.done();
+        if something_changed_for_wlr {
+            for (instance, outputs) in &mut data.wlr_management_instances {
+                if let Some(new_title) = new_title {
+                    instance.title(new_title.to_owned());
                 }
-            }
-
-            if something_changed_for_wlr {
-                for (instance, outputs) in &mut data.wlr_management_instances {
-                    if let Some(new_title) = new_title {
-                        instance.title(new_title.to_owned());
+                if let Some(new_app_id) = new_app_id {
+                    instance.app_id(new_app_id.to_owned());
+                }
+                if states_changed {
+                    instance.state(encode_wlr_states(&data.states, instance.version()));
+                }
+                if output_changed {
+                    for wl_output in outputs.drain(..) {
+                        instance.output_leave(&wl_output);
                     }
-                    if let Some(new_app_id) = new_app_id {
-                        instance.app_id(new_app_id.to_owned());
-                    }
-                    if states_changed {
-                        instance.state(data.states.iter().flat_map(|x| x.to_ne_bytes()).collect());
-                    }
-                    if output_changed {
-                        for wl_output in outputs.drain(..) {
-                            instance.output_leave(&wl_output);
-                        }
-                        if let Some(output) = &data.output {
-                            if let Some(client) = instance.client() {
-                                for wl_output in output.client_outputs(&client) {
-                                    instance.output_enter(&wl_output);
-                                    outputs.push(wl_output);
-                                }
+                    if let Some(output) = &data.output {
+                        if let Some(client) = instance.client() {
+                            for wl_output in output.client_outputs(&client) {
+                                instance.output_enter(&wl_output);
+                                outputs.push(wl_output);
                             }
                         }
                     }
-                    instance.done();
                 }
-            }
-
-            for outputs in data.wlr_management_instances.values_mut() {
-                // Clean up dead wl_outputs.
-                outputs.retain(|x| x.is_alive());
+                instance.done();
             }
         }
-        Entry::Vacant(entry) => {
-            // New window, start tracking it.
-            let mut data = ToplevelData {
-                identifier,
-                title: role.title.clone(),
-                app_id: role.app_id.clone(),
-                states,
-                output: output.cloned(),
-                ext_list_instances: HashSet::new(),
-                wlr_management_instances: HashMap::new(),
-            };
 
-            for manager in &protocol_state.ext_list_instances {
-                if let Some(client) = manager.client() {
-                    data.add_ext_instance::<State>(&protocol_state.display, &client, manager);
-                }
-            }
-
-            for manager in &protocol_state.wlr_management_instances {
-                if let Some(client) = manager.client() {
-                    data.add_wlr_instance::<State>(&protocol_state.display, &client, manager);
-                }
-            }
-
-            entry.insert(data);
+        for outputs in data.wlr_management_instances.values_mut() {
+            // Clean up dead wl_outputs.
+            outputs.retain(|x| x.is_alive());
         }
+    } else if let Entry::Vacant(entry) = protocol_state.toplevels.entry(wl_surface.clone()) {
+        // New window, start tracking it.
+        let mut data = ToplevelData {
+            identifier,
+            title: role.title.clone(),
+            app_id: role.app_id.clone(),
+            states,
+            output: output.cloned(),
+            last_seen_gen: current_gen,
+            ext_list_instances: HashSet::new(),
+            wlr_management_instances: HashMap::new(),
+        };
+
+        for manager in &protocol_state.ext_list_instances {
+            if let Some(client) = manager.client() {
+                data.add_ext_instance::<State>(&protocol_state.display, &client, manager);
+            }
+        }
+
+        for manager in &protocol_state.wlr_management_instances {
+            if let Some(client) = manager.client() {
+                data.add_wlr_instance::<State>(&protocol_state.display, &client, manager);
+            }
+        }
+
+        entry.insert(data);
     }
 }
 
@@ -340,13 +347,17 @@ impl ToplevelData {
         D: Dispatch<ExtForeignToplevelHandleV1, EmptyData>,
         D: 'static,
     {
-        let toplevel = client
-            .create_resource::<ExtForeignToplevelHandleV1, _, D>(
-                handle,
-                manager.version(),
-                EmptyData,
-            )
-            .unwrap();
+        let toplevel = match client.create_resource::<ExtForeignToplevelHandleV1, _, D>(
+            handle,
+            manager.version(),
+            EmptyData,
+        ) {
+            Ok(toplevel) => toplevel,
+            Err(err) => {
+                warn!("error creating ext_foreign_toplevel_handle_v1: {err:?}");
+                return;
+            }
+        };
         manager.toplevel(&toplevel);
 
         toplevel.identifier(self.identifier.to_protocol_identifier());
@@ -372,13 +383,17 @@ impl ToplevelData {
         D: Dispatch<ZwlrForeignToplevelHandleV1, EmptyData>,
         D: 'static,
     {
-        let toplevel = client
-            .create_resource::<ZwlrForeignToplevelHandleV1, _, D>(
-                handle,
-                manager.version(),
-                EmptyData,
-            )
-            .unwrap();
+        let toplevel = match client.create_resource::<ZwlrForeignToplevelHandleV1, _, D>(
+            handle,
+            manager.version(),
+            EmptyData,
+        ) {
+            Ok(toplevel) => toplevel,
+            Err(err) => {
+                warn!("error creating zwlr_foreign_toplevel_handle_v1: {err:?}");
+                return;
+            }
+        };
         manager.toplevel(&toplevel);
 
         if let Some(title) = &self.title {
@@ -388,7 +403,7 @@ impl ToplevelData {
             toplevel.app_id(app_id.clone());
         }
 
-        toplevel.state(self.states.iter().flat_map(|x| x.to_ne_bytes()).collect());
+        toplevel.state(encode_wlr_states(&self.states, toplevel.version()));
 
         let mut outputs = Vec::new();
         if let Some(output) = &self.output {
@@ -449,11 +464,12 @@ where
     ) {
         match request {
             ext_foreign_toplevel_list_v1::Request::Stop => {
-                resource.finished();
-
-                // remove the instance here so we won't send any more events.
+                // Remove the instance first so repeated `stop` calls don't emit duplicate
+                // `finished` events.
                 let state = state.foreign_toplevel_manager_state();
-                state.ext_list_instances.remove(resource);
+                if state.ext_list_instances.remove(resource) {
+                    resource.finished();
+                }
             }
             ext_foreign_toplevel_list_v1::Request::Destroy => {}
             _ => unreachable!(),
@@ -663,7 +679,14 @@ where
             zwlr_foreign_toplevel_handle_v1::Request::Close => {
                 state.close(surface);
             }
-            zwlr_foreign_toplevel_handle_v1::Request::SetRectangle { .. } => (),
+            zwlr_foreign_toplevel_handle_v1::Request::SetRectangle { width, height, .. } => {
+                if width < 0 || height < 0 {
+                    resource.post_error(
+                        zwlr_foreign_toplevel_handle_v1::Error::InvalidRectangle,
+                        "rectangle width and height must not be negative",
+                    );
+                }
+            }
             zwlr_foreign_toplevel_handle_v1::Request::Destroy => (),
             zwlr_foreign_toplevel_handle_v1::Request::SetFullscreen { output } => {
                 state.set_fullscreen(surface, output);
@@ -681,6 +704,16 @@ where
             data.wlr_management_instances.remove(resource);
         }
     }
+}
+
+fn encode_wlr_states(states: &[u32], version: u32) -> Vec<u8> {
+    let fullscreen = zwlr_foreign_toplevel_handle_v1::State::Fullscreen as u32;
+    states
+        .iter()
+        .copied()
+        .filter(|&s| version >= 2 || s != fullscreen)
+        .flat_map(u32::to_ne_bytes)
+        .collect()
 }
 
 fn to_state_vec(states: &ToplevelStateSet, has_focus: bool) -> ArrayVec<u32, 3> {

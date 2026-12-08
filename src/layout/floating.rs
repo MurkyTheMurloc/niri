@@ -266,12 +266,20 @@ impl<W: LayoutElement> FloatingSpace<W> {
         self.tiles.iter().any(Tile::are_transitions_ongoing) || !self.closing_windows.is_empty()
     }
 
+    pub fn has_moving_between_workspaces(&self) -> bool {
+        self.tiles.iter().any(Tile::is_moving_between_workspaces)
+    }
+
     pub fn update_render_elements(
         &mut self,
         is_active: bool,
         view_rect: Rectangle<f64, Logical>,
         layer: RenderLayer,
     ) {
+        if self.tiles.is_empty() {
+            return;
+        }
+
         let active = self.active_window_id.clone();
         for (tile, offset) in self.tiles_with_offsets_mut() {
             // Skip tiles belonging to a different render layer.

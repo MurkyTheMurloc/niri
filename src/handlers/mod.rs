@@ -9,7 +9,6 @@ use std::fs::File;
 use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 use smithay::backend::allocator::dmabuf::Dmabuf;
@@ -101,8 +100,7 @@ impl SeatHandler for State {
             image = CursorImageStatus::Named(CursorIcon::Crosshair);
         }
         self.niri.cursor_manager.set_cursor_image(image);
-        // FIXME: more granular
-        self.niri.queue_redraw_all();
+        self.niri.queue_redraw_outputs_overlapping_pointer();
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
@@ -130,8 +128,7 @@ impl TabletSeatHandler for State {
     fn tablet_tool_image(&mut self, _tool: &TabletToolDescriptor, image: CursorImageStatus) {
         // FIXME: tablet tools should have their own cursors.
         self.niri.cursor_manager.set_cursor_image(image);
-        // FIXME: granular.
-        self.niri.queue_redraw_all();
+        self.niri.queue_redraw_outputs_overlapping_pointer();
     }
 }
 
@@ -304,18 +301,94 @@ impl SelectionHandler for State {
         _seat: Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
+        use std::io::ErrorKind;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use smithay::reexports::calloop::generic::Generic;
+        use smithay::reexports::calloop::{Interest, Mode, PostAction};
+
+        const MAX_ACTIVE_SELECTION_WRITES: usize = 32;
+        static ACTIVE_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+        struct ActiveWriteGuard;
+        impl Drop for ActiveWriteGuard {
+            fn drop(&mut self) {
+                ACTIVE_WRITES.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
         let _span = tracy_client::span!("send_selection");
 
+        if user_data.is_empty() {
+            return;
+        }
+
+        if ACTIVE_WRITES.fetch_add(1, Ordering::Relaxed) >= MAX_ACTIVE_SELECTION_WRITES {
+            ACTIVE_WRITES.fetch_sub(1, Ordering::Relaxed);
+            warn!("dropping selection transfer: max concurrent transfers reached");
+            return;
+        }
+        let guard = ActiveWriteGuard;
+
+        if let Err(err) = fcntl_setfl(&fd, OFlags::NONBLOCK) {
+            warn!("error setting O_NONBLOCK on selection target fd: {err:?}");
+            return;
+        }
+
         let buf = user_data.clone();
-        thread::spawn(move || {
-            // Clear O_NONBLOCK, otherwise File::write_all() will stop halfway.
-            if let Err(err) = fcntl_setfl(&fd, OFlags::empty()) {
-                warn!("error clearing flags on selection target fd: {err:?}");
+        let mut written = 0usize;
+        let timeout_token = std::rc::Rc::new(std::cell::Cell::new(None));
+        let timeout_token_cb = timeout_token.clone();
+        let source = Generic::new(File::from(fd), Interest::WRITE, Mode::Level);
+        match self
+            .niri
+            .event_loop
+            .insert_source(source, move |_, file, state| {
+                let _guard = &guard;
+                let mut file_ref: &File = file;
+                while written < buf.len() {
+                    match file_ref.write(&buf[written..]) {
+                        Ok(0) => {
+                            if let Some(t) = timeout_token_cb.take() {
+                                state.niri.event_loop.remove(t);
+                            }
+                            return Ok(PostAction::Remove);
+                        }
+                        Ok(n) => written += n,
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            return Ok(PostAction::Continue);
+                        }
+                        Err(err) => {
+                            warn!("error writing selection: {err:?}");
+                            if let Some(t) = timeout_token_cb.take() {
+                                state.niri.event_loop.remove(t);
+                            }
+                            return Ok(PostAction::Remove);
+                        }
+                    }
+                }
+                if let Some(t) = timeout_token_cb.take() {
+                    state.niri.event_loop.remove(t);
+                }
+                Ok(PostAction::Remove)
+            })
+        {
+            Ok(write_token) => {
+                let timer = smithay::reexports::calloop::timer::Timer::from_duration(
+                    Duration::from_secs(10),
+                );
+                if let Ok(t) = self.niri.event_loop.insert_source(timer, move |_, _, state| {
+                    state.niri.event_loop.remove(write_token);
+                    smithay::reexports::calloop::timer::TimeoutAction::Drop
+                }) {
+                    timeout_token.set(Some(t));
+                }
             }
-            if let Err(err) = File::from(fd).write_all(&buf) {
-                warn!("error writing selection: {err:?}");
+            Err(err) => {
+                warn!("error registering non-blocking selection write: {err:?}");
             }
-        });
+        }
     }
 }
 

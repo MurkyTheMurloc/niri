@@ -1,10 +1,10 @@
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::mem;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use calloop::LoopHandle;
+use rustc_hash::FxHashMap;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::GbmDevice;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
@@ -33,8 +33,10 @@ pub struct Screencasting {
 
     pub pw_to_niri: calloop::channel::Sender<PwToNiri>,
 
-    /// Screencast output for each mapped window.
-    pub mapped_cast_output: HashMap<Window, Output>,
+    /// Screencast output for each mapped window (paired with last-seen generation counter
+    /// to avoid per-tick HashSet allocations and Window clones in `refresh_mapped_cast_outputs`).
+    pub mapped_cast_output: FxHashMap<Window, (Output, u64)>,
+    cast_output_gen: u64,
 
     /// Window ID for the "dynamic cast" special window for the xdp-gnome picker.
     pub dynamic_cast_id_for_portal: MappedId,
@@ -68,7 +70,8 @@ impl Screencasting {
             casts: vec![],
             pending_dynamic_casts: vec![],
             pw_to_niri,
-            mapped_cast_output: HashMap::new(),
+            mapped_cast_output: FxHashMap::default(),
+            cast_output_gen: 0,
             dynamic_cast_id_for_portal: MappedId::next(),
             pipewire: None,
         }
@@ -182,7 +185,7 @@ impl State {
 
             // Use the cached output since it will be present even if the output was
             // currently disconnected.
-            let Some(output) = self.niri.casting.mapped_cast_output.get(&mapped.window) else {
+            let Some((output, _)) = self.niri.casting.mapped_cast_output.get(&mapped.window) else {
                 break;
             };
 
@@ -275,7 +278,9 @@ impl State {
             CastTarget::Window { id } => {
                 let mut windows = self.niri.layout.windows();
                 if let Some((_, mapped)) = windows.find(|(_, mapped)| mapped.id().get() == *id) {
-                    if let Some(output) = self.niri.casting.mapped_cast_output.get(&mapped.window) {
+                    if let Some((output, _)) =
+                        self.niri.casting.mapped_cast_output.get(&mapped.window)
+                    {
                         refresh = Some(output.current_mode().unwrap().refresh as u32);
                     }
                 }
@@ -472,32 +477,41 @@ impl State {
 
 impl Niri {
     pub fn refresh_mapped_cast_outputs(&mut self) {
-        let mut seen = HashSet::new();
-        let mut output_changed = vec![];
+        self.casting.cast_output_gen = self.casting.cast_output_gen.wrapping_add(1);
+        let gen = self.casting.cast_output_gen;
+        let has_casts = !self.casting.casts.is_empty();
+        let mut output_changed = Vec::new();
+        let mut live_with_output = 0usize;
 
         self.layout.with_windows(|mapped, output, _, _| {
-            seen.insert(mapped.window.clone());
-
-            let Some(output) = output else {
-                return;
-            };
-
-            match self.casting.mapped_cast_output.entry(mapped.window.clone()) {
-                Entry::Occupied(mut entry) => {
-                    if entry.get() != output {
-                        entry.insert(output.clone());
-                        output_changed.push((mapped.id(), output.clone()));
+            if let Some(entry) = self.casting.mapped_cast_output.get_mut(&mapped.window) {
+                entry.1 = gen;
+                live_with_output += 1;
+                if let Some(output) = output {
+                    if entry.0 != *output {
+                        entry.0 = output.clone();
+                        if has_casts {
+                            output_changed.push((mapped.id(), output.clone()));
+                        }
                     }
                 }
-                Entry::Vacant(entry) => {
-                    entry.insert(output.clone());
-                }
+            } else if let Some(output) = output {
+                self.casting
+                    .mapped_cast_output
+                    .insert(mapped.window.clone(), (output.clone(), gen));
+                live_with_output += 1;
             }
         });
 
-        self.casting
-            .mapped_cast_output
-            .retain(|win, _| seen.contains(win));
+        if self.casting.mapped_cast_output.len() != live_with_output {
+            self.casting
+                .mapped_cast_output
+                .retain(|_, (_, last_gen)| *last_gen == gen);
+        }
+
+        if output_changed.is_empty() {
+            return;
+        }
 
         let mut to_stop = vec![];
         for (id, out) in output_changed {
@@ -766,7 +780,7 @@ impl Niri {
             .layout
             .windows()
             .find(|(_, m)| m.id().get() == window_id)?;
-        let output = self.casting.mapped_cast_output.get(&mapped.window)?;
+        let (output, _) = self.casting.mapped_cast_output.get(&mapped.window)?;
         let scale = Scale::from(output.current_scale().fractional_scale());
         let bbox = mapped.capture_bbox(scale);
         let refresh = output.current_mode().unwrap().refresh as u32;

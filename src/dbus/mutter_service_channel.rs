@@ -28,7 +28,10 @@ impl ServiceChannel {
             ));
         }
 
-        let (sock1, sock2) = UnixStream::pair().unwrap();
+        let (sock1, sock2) = UnixStream::pair().map_err(|err| {
+            warn!("error creating unix socket pair for service channel: {err:?}");
+            fdo::Error::Failed("error creating socket pair".to_owned())
+        })?;
         let client = NewClient {
             client: sock2,
             restricted: false,

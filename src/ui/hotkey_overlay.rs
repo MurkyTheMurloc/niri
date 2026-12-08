@@ -6,14 +6,15 @@ use std::iter::zip;
 use std::rc::Rc;
 
 use niri_config::{Action, Bind, Config, Key, ModKey, Modifiers, Trigger};
+use ordered_float::NotNan;
 use pangocairo::cairo::{self, ImageSurface};
 use pangocairo::pango::{AttrColor, AttrInt, AttrList, AttrString, FontDescription, Weight};
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::input::keyboard::xkb::keysym_get_name;
-use smithay::output::{Output, WeakOutput};
+use smithay::output::Output;
 use smithay::reexports::gbm::Format as Fourcc;
-use smithay::utils::{Scale, Transform};
+use smithay::utils::Transform;
 
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
@@ -31,7 +32,7 @@ pub struct HotkeyOverlay {
     is_open: bool,
     config: Rc<RefCell<Config>>,
     mod_key: ModKey,
-    buffers: RefCell<HashMap<WeakOutput, RenderedOverlay>>,
+    buffers: RefCell<HashMap<NotNan<f64>, RenderedOverlay>>,
 }
 
 pub struct RenderedOverlay {
@@ -60,6 +61,7 @@ impl HotkeyOverlay {
     pub fn hide(&mut self) -> bool {
         if self.is_open {
             self.is_open = false;
+            self.buffers.borrow_mut().clear();
             true
         } else {
             false
@@ -88,19 +90,10 @@ impl HotkeyOverlay {
         let output_size = output_size(output);
 
         let mut buffers = self.buffers.borrow_mut();
-        buffers.retain(|output, _| output.is_alive());
 
-        // FIXME: should probably use the working area rather than view size.
-        let weak = output.downgrade();
-        if let Some(rendered) = buffers.get(&weak) {
-            if let Some(buffer) = &rendered.buffer {
-                if buffer.texture_scale() != Scale::from(scale) {
-                    buffers.remove(&weak);
-                }
-            }
-        }
-
-        let rendered = buffers.entry(weak).or_insert_with(|| {
+        // Key by scale so identical-scale multi-monitor outputs share a single GPU texture.
+        let scale_key = NotNan::new(scale).unwrap();
+        let rendered = buffers.entry(scale_key).or_insert_with(|| {
             let renderer = renderer.as_gles_renderer();
             render(renderer, &self.config.borrow(), self.mod_key, scale)
                 .unwrap_or_else(|_| RenderedOverlay { buffer: None })
@@ -409,6 +402,10 @@ fn render(
         })
         .collect::<Vec<_>>();
 
+    if strings.is_empty() {
+        return Ok(RenderedOverlay { buffer: None });
+    }
+
     let key_width = key_sizes.iter().map(|(w, _)| w).max().unwrap();
     let action_width = action_sizes.iter().map(|(w, _)| w).max().unwrap();
     let mut width = key_width + padding + action_width;
@@ -522,12 +519,12 @@ fn action_name(action: &Action) -> String {
         Action::Screenshot(_, _) => String::from("Take a Screenshot"),
         Action::Spawn(args) => format!(
             "Spawn <span face='monospace' bgcolor='#000000'>{}</span>",
-            args.first().unwrap_or(&String::new())
+            pango::glib::markup_escape_text(args.first().map_or("", String::as_str))
         ),
         Action::SpawnSh(command) => format!(
             "Spawn <span face='monospace' bgcolor='#000000'>{}</span>",
             // Fairly crude but should get the job done in most cases.
-            command.split_ascii_whitespace().next().unwrap_or("")
+            pango::glib::markup_escape_text(command.split_ascii_whitespace().next().unwrap_or(""))
         ),
         _ => String::from("FIXME: Unknown"),
     }

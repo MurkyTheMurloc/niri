@@ -297,10 +297,11 @@ pub fn make_screenshot_path(config: &Config) -> anyhow::Result<Option<PathBuf>> 
         let time = libc::time(null_mut());
         ensure!(time != -1, "error in time()");
 
-        let tm = libc::localtime(&time);
-        ensure!(!tm.is_null(), "error in localtime()");
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+        let tm_ptr = libc::localtime_r(&time, tm.as_mut_ptr());
+        ensure!(!tm_ptr.is_null(), "error in localtime_r()");
 
-        let rv = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), format.as_ptr(), tm);
+        let rv = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), format.as_ptr(), tm_ptr);
         ensure!(rv != 0, "error formatting time");
 
         path = PathBuf::from(OsStr::from_bytes(&buf[..rv]));
@@ -423,48 +424,56 @@ pub fn update_tiled_state(
     prefer_no_csd: bool,
     force_tiled: Option<bool>,
 ) {
-    // Determine the default value for our tiled state. The idea is to use the tiled state to
-    // make windows rectangular even if they don't support xdg-decoration (e.g. GTK).
-    //
-    // If the user prefers no CSD, it's a reasonable assumption that they would prefer to get
-    // rid of the various client-side rounded corners also by using the tiled state.
-    let should_tile = || {
-        // Figure out if the client bound any decoration globals for this window. In this case,
-        // the pending decoration mode will be set to something (we always set it upon binding the
-        // global).
-        //
-        // If the client bound a decoration global, use the mode that we negotiated. This way,
-        // changing the decoration mode on the client at runtime will synchronize with the
-        // default tiled state.
-        if let Some(mode) = toplevel.with_pending_state(|state| state.decoration_mode) {
-            mode == zxdg_toplevel_decoration_v1::Mode::ServerSide
-        } else if let Some(mode) = with_states(toplevel.wl_surface(), |states| {
-            states.data_map.get::<KdeDecorationsModeState>().cloned()
-        }) {
-            // Actually, make the KDE decoration overridable with prefer_no_csd. GTK 3 likes to
-            // always request CSD through it, and we want prefer_no_csd to set the tiled state
-            // automatically for GTK 3. Also, unlike xdg-decoration, KDE decoration is not
-            // synchronized to commits, so that argument is less important.
-            mode.is_server() || prefer_no_csd
-        } else {
-            // The client doesn't see or doesn't care about the decoration protocols. In this
-            // case, use the current prefer_no_csd value as the user's intention.
-            //
-            // This is a bit weird because it makes it seem like prefer_no_csd can apply live,
-            // while that isn't really the case. That's because prefer_no_csd controls two separate
-            // things: whether the client sees the decoration globals, and the tiled state.
-            //
-            // A more accurate way would perhaps be to check if the client cannot see the
-            // decoration globals, and in this case behave as if prefer_no_csd was false. However,
-            // this also regresses the common case of GTK 4 applications that do not react to
-            // xdg-decoration in any way, and therefore the tiled state *is* the "no CSD" mode from
-            // the user's perspective, so by artificially gating it we would artificially make it
-            // impossible to apply it live for GTK 4 applications.
-            prefer_no_csd
-        }
-    };
+    // Read current pending/server decoration_mode and tiled flags in a single `with_states`
+    // without calling `with_pending_state`, which would eagerly instantiate `server_pending`
+    // inside Smithay and defeat the `server_pending.is_none()` fast path in configure checks.
+    let (should_tile, already_matches) = with_states(toplevel.wl_surface(), |states| {
+        let role = states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .unwrap()
+            .lock()
+            .unwrap();
 
-    let should_tile = force_tiled.unwrap_or_else(should_tile);
+        let check_tiled = |states: &smithay::wayland::shell::xdg::ToplevelStateSet| {
+            let l = states.contains(xdg_toplevel::State::TiledLeft);
+            let r = states.contains(xdg_toplevel::State::TiledRight);
+            let t = states.contains(xdg_toplevel::State::TiledTop);
+            let b = states.contains(xdg_toplevel::State::TiledBottom);
+            (l && r && t && b, l || r || t || b)
+        };
+
+        let (decoration_mode, (has_all_tiled, has_any_tiled)) =
+            if let Some(pending) = &role.server_pending {
+                (pending.decoration_mode, check_tiled(&pending.states))
+            } else {
+                let current = role.current_server_state();
+                (current.decoration_mode, check_tiled(&current.states))
+            };
+        drop(role);
+
+        let should_tile = force_tiled.unwrap_or_else(|| {
+            if let Some(mode) = decoration_mode {
+                mode == zxdg_toplevel_decoration_v1::Mode::ServerSide
+            } else if let Some(mode) = states.data_map.get::<KdeDecorationsModeState>() {
+                mode.is_server() || prefer_no_csd
+            } else {
+                prefer_no_csd
+            }
+        });
+
+        let already_matches = if should_tile {
+            has_all_tiled
+        } else {
+            !has_any_tiled
+        };
+
+        (should_tile, already_matches)
+    });
+
+    if already_matches {
+        return;
+    }
 
     toplevel.with_pending_state(|state| {
         if should_tile {

@@ -1,7 +1,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::iter::zip;
 use std::mem;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use niri_config::{FloatOrInt, OutputName, Vrr};
 use niri_ipc::Transform;
@@ -28,6 +28,12 @@ use crate::utils::ipc_transform_to_smithay;
 
 const VERSION: u32 = 4;
 
+const PROP_MODE: u8 = 1 << 0;
+const PROP_POSITION: u8 = 1 << 1;
+const PROP_TRANSFORM: u8 = 1 << 2;
+const PROP_SCALE: u8 = 1 << 3;
+const PROP_ADAPTIVE_SYNC: u8 = 1 << 4;
+
 #[derive(Debug)]
 struct ClientData {
     heads: HashMap<OutputId, (ZwlrOutputHeadV1, Vec<ZwlrOutputModeV1>)>,
@@ -38,7 +44,7 @@ struct ClientData {
 pub struct OutputManagementManagerState {
     display: DisplayHandle,
     serial: u32,
-    clients: HashMap<ClientId, ClientData>,
+    clients: HashMap<ZwlrOutputManagerV1, ClientData>,
     current_state: HashMap<OutputId, niri_ipc::Output>,
     current_config: niri_config::Outputs,
 }
@@ -52,19 +58,31 @@ pub trait OutputManagementHandler {
     fn apply_output_config(&mut self, config: niri_config::Outputs);
 }
 
+pub struct OutputHeadData {
+    output: OutputId,
+    manager: ZwlrOutputManagerV1,
+}
+
 struct OutputConfigurationData {
     serial: u32,
+    manager: ZwlrOutputManagerV1,
 }
 
 #[derive(Debug)]
 enum OutputConfigurationState {
     Ongoing(HashMap<OutputId, niri_config::Output>),
     Finished,
+    Cancelled,
 }
 
 pub enum OutputConfigurationHeadState {
     Cancelled,
-    Ok(OutputId, ZwlrOutputConfigurationV1),
+    Ok {
+        output: OutputId,
+        conf: ZwlrOutputConfigurationV1,
+        manager: ZwlrOutputManagerV1,
+        set_props: AtomicU8,
+    },
 }
 
 impl OutputManagementManagerState {
@@ -112,47 +130,43 @@ impl OutputManagementManagerState {
                 }
 
                 // Winit and virtual outputs can change modes; on a TTY custom modes can add/remove
-                // a mode.
+                // a mode. Recreate mode objects cleanly so mode properties remain immutable per
+                // spec and preferred flags stay accurate.
                 let modes_changed = old.modes != conf.modes;
                 if modes_changed {
                     changed = true;
+                    let mode_max_ver = ZwlrOutputModeV1::interface().version;
                     for client in self.clients.values_mut() {
                         if let Some((head, modes)) = client.heads.get_mut(output) {
-                            // Ends on the shortest iterator.
-                            let zwlr_modes_with_modes = zip(modes.iter(), &conf.modes);
-                            let least_modes_len = zwlr_modes_with_modes.len();
-
-                            for (wl_mode, mode) in zwlr_modes_with_modes {
-                                wl_mode.size(i32::from(mode.width), i32::from(mode.height));
-                                if let Ok(refresh_rate) = mode.refresh_rate.try_into() {
-                                    wl_mode.refresh(refresh_rate);
-                                }
+                            for old_mode in modes.drain(..) {
+                                old_mode.finished();
                             }
 
-                            if let Some(client) = client.manager.client() {
-                                if conf.modes.len() > least_modes_len {
-                                    for mode in &conf.modes[least_modes_len..] {
-                                        // One or more modes were added.
-                                        let new_mode = client
-                                            .create_resource::<ZwlrOutputModeV1, _, State>(
-                                                &self.display,
-                                                head.version(),
-                                                EmptyData,
-                                            )
-                                            .unwrap();
-                                        head.mode(&new_mode);
-                                        new_mode
-                                            .size(i32::from(mode.width), i32::from(mode.height));
-                                        if let Ok(refresh_rate) = mode.refresh_rate.try_into() {
-                                            new_mode.refresh(refresh_rate)
+                            if let Some(wl_client) = client.manager.client() {
+                                let mode_ver = head.version().min(mode_max_ver);
+                                modes.reserve(conf.modes.len());
+                                for mode in &conf.modes {
+                                    let new_mode = match wl_client
+                                        .create_resource::<ZwlrOutputModeV1, _, State>(
+                                            &self.display,
+                                            mode_ver,
+                                            EmptyData,
+                                        ) {
+                                        Ok(m) => m,
+                                        Err(err) => {
+                                            warn!("error creating zwlr_output_mode_v1: {err:?}");
+                                            break;
                                         }
-                                        modes.push(new_mode);
+                                    };
+                                    head.mode(&new_mode);
+                                    new_mode.size(i32::from(mode.width), i32::from(mode.height));
+                                    if mode.is_preferred {
+                                        new_mode.preferred();
                                     }
-                                } else if modes.len() > least_modes_len {
-                                    // One or more modes were removed.
-                                    for mode in modes.drain(least_modes_len..) {
-                                        mode.finished();
+                                    if let Ok(refresh_rate) = mode.refresh_rate.try_into() {
+                                        new_mode.refresh(refresh_rate);
                                     }
+                                    modes.push(new_mode);
                                 }
                             }
                         }
@@ -161,9 +175,7 @@ impl OutputManagementManagerState {
 
                 match (old.current_mode, conf.current_mode) {
                     (Some(old_index), Some(new_index)) => {
-                        if old.modes.len() == conf.modes.len()
-                            && (modes_changed || old_index != new_index)
-                        {
+                        if modes_changed || old_index != new_index {
                             changed = true;
                             for client in self.clients.values() {
                                 if let Some((head, modes)) = client.heads.get(output) {
@@ -187,18 +199,14 @@ impl OutputManagementManagerState {
                         }
                     }
                     (None, Some(new_index)) => {
-                        if old.modes.len() == conf.modes.len() {
-                            changed = true;
-                            for client in self.clients.values() {
-                                if let Some((head, modes)) = client.heads.get(output) {
-                                    head.enabled(1);
-                                    if let Some(mode) = modes.get(new_index) {
-                                        head.current_mode(mode);
-                                    } else {
-                                        error!(
-                                            "output new mode doesnt exist for the client's output"
-                                        );
-                                    }
+                        changed = true;
+                        for client in self.clients.values() {
+                            if let Some((head, modes)) = client.heads.get(output) {
+                                head.enabled(1);
+                                if let Some(mode) = modes.get(new_index) {
+                                    head.current_mode(mode);
+                                } else {
+                                    error!("output new mode doesnt exist for the client's output");
                                 }
                             }
                         }
@@ -259,11 +267,14 @@ impl OutputManagementManagerState {
         }
         if changed {
             self.current_state = new_state;
-            self.serial += 1;
-            for data in self.clients.values() {
+            self.serial = self.serial.wrapping_add(1);
+            for data in self.clients.values_mut() {
                 data.manager.done(self.serial);
-                for conf in data.confs.keys() {
-                    conf.cancelled();
+                for (conf, state) in &mut data.confs {
+                    if matches!(state, OutputConfigurationState::Ongoing(_)) {
+                        *state = OutputConfigurationState::Cancelled;
+                        conf.cancelled();
+                    }
                 }
             }
         }
@@ -274,7 +285,7 @@ impl<D> GlobalDispatch2<ZwlrOutputManagerV1, D> for OutputManagementManagerGloba
 where
     D: Dispatch<ZwlrOutputManagerV1, EmptyData>,
     D: Dispatch<ZwlrOutputModeV1, EmptyData>,
-    D: Dispatch<ZwlrOutputHeadV1, OutputId>,
+    D: Dispatch<ZwlrOutputHeadV1, OutputHeadData>,
     D: OutputManagementHandler,
     D: 'static,
 {
@@ -296,7 +307,7 @@ where
         for (output, conf) in &g_state.current_state {
             send_new_head::<D>(display, client, &mut client_data, *output, conf);
         }
-        g_state.clients.insert(client.id(), client_data);
+        g_state.clients.insert(manager.clone(), client_data);
         manager.done(g_state.serial);
     }
 
@@ -314,8 +325,8 @@ where
     fn request(
         &self,
         state: &mut D,
-        client: &Client,
-        _manager: &ZwlrOutputManagerV1,
+        _client: &Client,
+        manager: &ZwlrOutputManagerV1,
         request: zwlr_output_manager_v1::Request,
         _display: &DisplayHandle,
         data_init: &mut DataInit<'_, D>,
@@ -323,27 +334,35 @@ where
         match request {
             zwlr_output_manager_v1::Request::CreateConfiguration { id, serial } => {
                 let g_state = state.output_management_state();
-                let conf = data_init.init(id, OutputConfigurationData { serial });
-                if let Some(client_data) = g_state.clients.get_mut(&client.id()) {
-                    if serial != g_state.serial {
+                let conf = data_init.init(
+                    id,
+                    OutputConfigurationData {
+                        serial,
+                        manager: manager.clone(),
+                    },
+                );
+                if let Some(client_data) = g_state.clients.get_mut(manager) {
+                    let conf_state = if serial != g_state.serial {
                         conf.cancelled();
-                    }
-                    let state = OutputConfigurationState::Ongoing(HashMap::new());
-                    client_data.confs.insert(conf, state);
+                        OutputConfigurationState::Cancelled
+                    } else {
+                        OutputConfigurationState::Ongoing(HashMap::new())
+                    };
+                    client_data.confs.insert(conf, conf_state);
                 } else {
-                    error!("CreateConfiguration: missing client data");
+                    conf.cancelled();
                 }
             }
             zwlr_output_manager_v1::Request::Stop => {
-                if let Some(c) = state.output_management_state().clients.remove(&client.id()) {
-                    c.manager.finished()
+                if let Some(c) = state.output_management_state().clients.remove(manager) {
+                    c.manager.finished();
                 }
             }
             _ => unreachable!(),
         }
     }
-    fn destroyed(&self, state: &mut D, client: ClientId, _resource: &ZwlrOutputManagerV1) {
-        state.output_management_state().clients.remove(&client);
+    fn destroyed(&self, state: &mut D, _client: ClientId, resource: &ZwlrOutputManagerV1) {
+        state.output_management_state().clients.remove(resource);
     }
 }
 
@@ -356,7 +375,7 @@ where
     fn request(
         &self,
         state: &mut D,
-        client: &Client,
+        _client: &Client,
         conf: &ZwlrOutputConfigurationV1,
         request: zwlr_output_configuration_v1::Request,
         _display: &DisplayHandle,
@@ -370,19 +389,20 @@ where
 
         let new_config = g_state
             .clients
-            .get_mut(&client.id())
+            .get_mut(&self.manager)
             .and_then(|data| data.confs.get_mut(conf));
         if new_config.is_none() {
-            error!("OutputConfiguration: request from unknown configuration object");
+            debug!("OutputConfiguration: request from unknown configuration object");
         }
 
         match request {
             zwlr_output_configuration_v1::Request::EnableHead { id, head } => {
-                let Some(output) = head.data::<OutputId>() else {
+                let Some(head_data) = head.data::<OutputHeadData>() else {
                     error!("EnableHead: Missing attached output");
                     let _fail = data_init.init(id, OutputConfigurationHeadState::Cancelled);
                     return;
                 };
+                let output = &head_data.output;
                 if outdated {
                     let _fail = data_init.init(id, OutputConfigurationHeadState::Cancelled);
                     return;
@@ -395,10 +415,12 @@ where
 
                 let OutputConfigurationState::Ongoing(new_config) = new_config else {
                     let _fail = data_init.init(id, OutputConfigurationHeadState::Cancelled);
-                    conf.post_error(
-                        zwlr_output_configuration_v1::Error::AlreadyUsed,
-                        "configuration had already been used",
-                    );
+                    if matches!(new_config, OutputConfigurationState::Finished) {
+                        conf.post_error(
+                            zwlr_output_configuration_v1::Error::AlreadyUsed,
+                            "configuration had already been used",
+                        );
+                    }
                     return;
                 };
 
@@ -432,31 +454,42 @@ where
                     }
                 };
 
-                data_init.init(id, OutputConfigurationHeadState::Ok(*output, conf.clone()));
+                data_init.init(
+                    id,
+                    OutputConfigurationHeadState::Ok {
+                        output: *output,
+                        conf: conf.clone(),
+                        manager: self.manager.clone(),
+                        set_props: AtomicU8::new(0),
+                    },
+                );
             }
             zwlr_output_configuration_v1::Request::DisableHead { head } => {
                 if outdated {
                     return;
                 }
-                let Some(output) = head.data::<OutputId>() else {
+                let Some(head_data) = head.data::<OutputHeadData>() else {
                     error!("DisableHead: missing attached output head name");
                     return;
                 };
+                let output = &head_data.output;
 
                 let Some(new_config) = new_config else {
                     return;
                 };
 
                 let OutputConfigurationState::Ongoing(new_config) = new_config else {
-                    conf.post_error(
-                        zwlr_output_configuration_v1::Error::AlreadyUsed,
-                        "configuration had already been used",
-                    );
+                    if matches!(new_config, OutputConfigurationState::Finished) {
+                        conf.post_error(
+                            zwlr_output_configuration_v1::Error::AlreadyUsed,
+                            "configuration had already been used",
+                        );
+                    }
                     return;
                 };
 
                 let Some(current_config) = g_state.current_state.get(output) else {
-                    error!("EnableHead: output missing from current config");
+                    error!("DisableHead: output missing from current config");
                     return;
                 };
 
@@ -483,24 +516,44 @@ where
                 };
             }
             zwlr_output_configuration_v1::Request::Apply => {
-                if outdated {
-                    conf.cancelled();
+                let Some(conf_state) = new_config else {
                     return;
+                };
+
+                match conf_state {
+                    OutputConfigurationState::Cancelled => return,
+                    OutputConfigurationState::Finished => {
+                        conf.post_error(
+                            zwlr_output_configuration_v1::Error::AlreadyUsed,
+                            "configuration had already been used",
+                        );
+                        return;
+                    }
+                    OutputConfigurationState::Ongoing(_) if outdated => {
+                        *conf_state = OutputConfigurationState::Cancelled;
+                        conf.cancelled();
+                        return;
+                    }
+                    OutputConfigurationState::Ongoing(_) => (),
                 }
 
-                let Some(new_config) = new_config else {
-                    return;
+                let OutputConfigurationState::Ongoing(new_config) =
+                    mem::replace(conf_state, OutputConfigurationState::Finished)
+                else {
+                    unreachable!();
                 };
 
-                let OutputConfigurationState::Ongoing(new_config) =
-                    mem::replace(new_config, OutputConfigurationState::Finished)
-                else {
+                if g_state
+                    .current_state
+                    .keys()
+                    .any(|output| !new_config.contains_key(output))
+                {
                     conf.post_error(
-                        zwlr_output_configuration_v1::Error::AlreadyUsed,
-                        "configuration had already been used",
+                        zwlr_output_configuration_v1::Error::UnconfiguredHead,
+                        "configuration does not configure all heads",
                     );
                     return;
-                };
+                }
 
                 let any_enabled = new_config.values().any(|c| !c.off);
                 if !any_enabled {
@@ -513,24 +566,44 @@ where
                 conf.succeeded();
             }
             zwlr_output_configuration_v1::Request::Test => {
-                if outdated {
-                    conf.cancelled();
+                let Some(conf_state) = new_config else {
                     return;
+                };
+
+                match conf_state {
+                    OutputConfigurationState::Cancelled => return,
+                    OutputConfigurationState::Finished => {
+                        conf.post_error(
+                            zwlr_output_configuration_v1::Error::AlreadyUsed,
+                            "configuration had already been used",
+                        );
+                        return;
+                    }
+                    OutputConfigurationState::Ongoing(_) if outdated => {
+                        *conf_state = OutputConfigurationState::Cancelled;
+                        conf.cancelled();
+                        return;
+                    }
+                    OutputConfigurationState::Ongoing(_) => (),
                 }
 
-                let Some(new_config) = new_config else {
-                    return;
+                let OutputConfigurationState::Ongoing(new_config) =
+                    mem::replace(conf_state, OutputConfigurationState::Finished)
+                else {
+                    unreachable!();
                 };
 
-                let OutputConfigurationState::Ongoing(new_config) =
-                    mem::replace(new_config, OutputConfigurationState::Finished)
-                else {
+                if g_state
+                    .current_state
+                    .keys()
+                    .any(|output| !new_config.contains_key(output))
+                {
                     conf.post_error(
-                        zwlr_output_configuration_v1::Error::AlreadyUsed,
-                        "configuration had already been used",
+                        zwlr_output_configuration_v1::Error::UnconfiguredHead,
+                        "configuration does not configure all heads",
                     );
                     return;
-                };
+                }
 
                 let any_enabled = new_config.values().any(|c| !c.off);
                 if !any_enabled {
@@ -542,12 +615,21 @@ where
                 conf.succeeded()
             }
             zwlr_output_configuration_v1::Request::Destroy => {
-                g_state
-                    .clients
-                    .get_mut(&client.id())
-                    .map(|d| d.confs.remove(conf));
+                if let Some(d) = g_state.clients.get_mut(&self.manager) {
+                    d.confs.remove(conf);
+                }
             }
             _ => unreachable!(),
+        }
+    }
+
+    fn destroyed(&self, state: &mut D, _client: ClientId, resource: &ZwlrOutputConfigurationV1) {
+        if let Some(d) = state
+            .output_management_state()
+            .clients
+            .get_mut(&self.manager)
+        {
+            d.confs.remove(resource);
         }
     }
 }
@@ -560,22 +642,28 @@ where
     fn request(
         &self,
         state: &mut D,
-        client: &Client,
+        _client: &Client,
         conf_head: &ZwlrOutputConfigurationHeadV1,
         request: zwlr_output_configuration_head_v1::Request,
         _display: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
-        let g_state = state.output_management_state();
-        let Some(client_data) = g_state.clients.get_mut(&client.id()) else {
-            error!("ConfigurationHead: missing client data");
-            return;
-        };
-        let OutputConfigurationHeadState::Ok(output_id, conf) = self else {
+        let OutputConfigurationHeadState::Ok {
+            output: output_id,
+            conf,
+            manager,
+            set_props,
+        } = self
+        else {
             warn!("ConfigurationHead: request sent to a cancelled head");
             return;
         };
-        let Some(OutputConfigurationData { serial }) = conf.data::<OutputConfigurationData>()
+        let g_state = state.output_management_state();
+        let Some(client_data) = g_state.clients.get_mut(manager) else {
+            error!("ConfigurationHead: missing client data");
+            return;
+        };
+        let Some(OutputConfigurationData { serial, .. }) = conf.data::<OutputConfigurationData>()
         else {
             error!("ConfigurationHead: missing serial");
             return;
@@ -589,10 +677,12 @@ where
             return;
         };
         let OutputConfigurationState::Ongoing(new_config) = new_config else {
-            conf.post_error(
-                zwlr_output_configuration_v1::Error::AlreadyUsed,
-                "configuration had already been used",
-            );
+            if matches!(new_config, OutputConfigurationState::Finished) {
+                conf.post_error(
+                    zwlr_output_configuration_v1::Error::AlreadyUsed,
+                    "configuration had already been used",
+                );
+            }
             return;
         };
         let Some(new_config) = new_config.get_mut(output_id) else {
@@ -600,8 +690,24 @@ where
             return;
         };
 
+        let claim_prop = |flag: u8| -> bool {
+            let prev = set_props.fetch_or(flag, Ordering::Relaxed);
+            if prev & flag != 0 {
+                conf_head.post_error(
+                    zwlr_output_configuration_head_v1::Error::AlreadySet,
+                    "property was already set on configuration head",
+                );
+                false
+            } else {
+                true
+            }
+        };
+
         match request {
             zwlr_output_configuration_head_v1::Request::SetMode { mode } => {
+                if !claim_prop(PROP_MODE) {
+                    return;
+                }
                 let index = match client_data
                     .heads
                     .get(output_id)
@@ -643,34 +749,48 @@ where
                 height,
                 refresh,
             } => {
+                if !claim_prop(PROP_MODE) {
+                    return;
+                }
+                if width <= 0 || height <= 0 || refresh < 0 {
+                    conf_head.post_error(
+                        zwlr_output_configuration_head_v1::Error::InvalidCustomMode,
+                        "invalid custom mode dimensions or refresh rate",
+                    );
+                    return;
+                }
                 let (width, height, refresh): (u16, u16, u32) =
                     match (width.try_into(), height.try_into(), refresh.try_into()) {
                         (Ok(width), Ok(height), Ok(refresh)) => (width, height, refresh),
                         _ => {
-                            warn!("SetCustomMode: invalid input data");
+                            conf_head.post_error(
+                                zwlr_output_configuration_head_v1::Error::InvalidCustomMode,
+                                "custom mode values out of range",
+                            );
                             return;
                         }
                     };
-
-                if refresh == 0 {
-                    warn!("SetCustomMode: refresh 0 requested, ignoring");
-                    return;
-                }
 
                 new_config.mode = Some(niri_config::output::Mode {
                     custom: true,
                     mode: niri_ipc::ConfiguredMode {
                         width,
                         height,
-                        refresh: Some(refresh as f64 / 1000.),
+                        refresh: (refresh > 0).then(|| refresh as f64 / 1000.),
                     },
                 });
                 new_config.modeline = None;
             }
             zwlr_output_configuration_head_v1::Request::SetPosition { x, y } => {
+                if !claim_prop(PROP_POSITION) {
+                    return;
+                }
                 new_config.position = Some(niri_config::Position { x, y });
             }
             zwlr_output_configuration_head_v1::Request::SetTransform { transform } => {
+                if !claim_prop(PROP_TRANSFORM) {
+                    return;
+                }
                 let transform = match transform {
                     WEnum::Value(WlTransform::Normal) => Transform::Normal,
                     WEnum::Value(WlTransform::_90) => Transform::_90,
@@ -692,16 +812,22 @@ where
                 new_config.transform = transform;
             }
             zwlr_output_configuration_head_v1::Request::SetScale { scale } => {
-                if scale <= 0. {
+                if !claim_prop(PROP_SCALE) {
+                    return;
+                }
+                if !scale.is_finite() || scale <= 0. {
                     conf_head.post_error(
                         zwlr_output_configuration_head_v1::Error::InvalidScale,
-                        "scale is negative or zero",
+                        "scale is negative, zero, or non-finite",
                     );
                     return;
                 }
                 new_config.scale = Some(FloatOrInt(scale));
             }
             zwlr_output_configuration_head_v1::Request::SetAdaptiveSync { state } => {
+                if !claim_prop(PROP_ADAPTIVE_SYNC) {
+                    return;
+                }
                 let vrr = match state {
                     WEnum::Value(AdaptiveSyncState::Enabled) => Some(Vrr { on_demand: false }),
                     WEnum::Value(AdaptiveSyncState::Disabled) => None,
@@ -721,7 +847,7 @@ where
     }
 }
 
-impl<D> Dispatch2<ZwlrOutputHeadV1, D> for OutputId
+impl<D> Dispatch2<ZwlrOutputHeadV1, D> for OutputHeadData
 where
     D: OutputManagementHandler,
     D: 'static,
@@ -740,9 +866,13 @@ where
             _ => unreachable!(),
         }
     }
-    fn destroyed(&self, state: &mut D, client: ClientId, _resource: &ZwlrOutputHeadV1) {
-        if let Some(c) = state.output_management_state().clients.get_mut(&client) {
-            c.heads.remove(self);
+    fn destroyed(&self, state: &mut D, _client: ClientId, _resource: &ZwlrOutputHeadV1) {
+        if let Some(c) = state
+            .output_management_state()
+            .clients
+            .get_mut(&self.manager)
+        {
+            c.heads.remove(&self.output);
         }
     }
 }
@@ -768,7 +898,8 @@ where
     }
 }
 
-fn notify_removed_head(clients: &mut HashMap<ClientId, ClientData>, head: &OutputId) {
+#[allow(clippy::mutable_key_type)]
+fn notify_removed_head(clients: &mut HashMap<ZwlrOutputManagerV1, ClientData>, head: &OutputId) {
     for data in clients.values_mut() {
         if let Some((head, mods)) = data.heads.remove(head) {
             mods.iter().for_each(|m| m.finished());
@@ -777,6 +908,7 @@ fn notify_removed_head(clients: &mut HashMap<ClientId, ClientData>, head: &Outpu
     }
 }
 
+#[allow(clippy::mutable_key_type)]
 fn notify_new_head(
     state: &mut OutputManagementManagerState,
     output: &OutputId,
@@ -799,13 +931,24 @@ fn send_new_head<D>(
     conf: &niri_ipc::Output,
 ) where
     D: Dispatch<ZwlrOutputModeV1, EmptyData>,
-    D: Dispatch<ZwlrOutputHeadV1, OutputId>,
+    D: Dispatch<ZwlrOutputHeadV1, OutputHeadData>,
     D: OutputManagementHandler,
     D: 'static,
 {
-    let new_head = client
-        .create_resource::<ZwlrOutputHeadV1, _, D>(display, client_data.manager.version(), output)
-        .unwrap();
+    let new_head = match client.create_resource::<ZwlrOutputHeadV1, _, D>(
+        display,
+        client_data.manager.version(),
+        OutputHeadData {
+            output,
+            manager: client_data.manager.clone(),
+        },
+    ) {
+        Ok(head) => head,
+        Err(err) => {
+            warn!("error creating zwlr_output_head_v1: {err:?}");
+            return;
+        }
+    };
     client_data.manager.head(&new_head);
     new_head.name(conf.name.clone());
     // Format matches what Output::new() does internally.
@@ -815,11 +958,20 @@ fn send_new_head<D>(
             new_head.physical_size(a, b);
         }
     }
+    let mode_ver = new_head
+        .version()
+        .min(ZwlrOutputModeV1::interface().version);
     let mut new_modes = Vec::with_capacity(conf.modes.len());
     for (index, mode) in conf.modes.iter().enumerate() {
-        let new_mode = client
-            .create_resource::<ZwlrOutputModeV1, _, D>(display, new_head.version(), EmptyData)
-            .unwrap();
+        let new_mode = match client
+            .create_resource::<ZwlrOutputModeV1, _, D>(display, mode_ver, EmptyData)
+        {
+            Ok(mode) => mode,
+            Err(err) => {
+                warn!("error creating zwlr_output_mode_v1: {err:?}");
+                break;
+            }
+        };
         new_head.mode(&new_mode);
         new_mode.size(i32::from(mode.width), i32::from(mode.height));
         if mode.is_preferred {
@@ -851,12 +1003,13 @@ fn send_new_head<D>(
         }
     }
 
-    if new_head.version() >= zwlr_output_head_v1::EVT_ADAPTIVE_SYNC_SINCE {
+    if conf.current_mode.is_some()
+        && new_head.version() >= zwlr_output_head_v1::EVT_ADAPTIVE_SYNC_SINCE
+    {
         new_head.adaptive_sync(match conf.vrr_enabled {
             true => AdaptiveSyncState::Enabled,
             false => AdaptiveSyncState::Disabled,
         });
     }
-    // new_head.serial_number(output.serial);
     client_data.heads.insert(output, (new_head, new_modes));
 }

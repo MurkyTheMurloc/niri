@@ -30,6 +30,7 @@ use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
 use smithay::backend::input::InputTime;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
+use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiFrame, MultiRenderer};
@@ -374,6 +375,7 @@ struct TtyOutputState {
 
 struct Surface {
     name: OutputName,
+    output: Output,
     compositor: GbmDrmCompositor,
     connector: connector::Handle,
     dmabuf_feedback: Option<SurfaceDmabufFeedback>,
@@ -385,6 +387,7 @@ struct Surface {
     /// Frame name for the VBlank frame.
     vblank_frame_name: tracy_client::FrameName,
     /// Plot name for the time since presentation plot.
+    #[cfg(feature = "profile-with-tracy")]
     time_since_presentation_plot_name: tracy_client::PlotName,
     /// Plot name for the presentation misprediction plot.
     presentation_misprediction_plot_name: tracy_client::PlotName,
@@ -936,9 +939,13 @@ impl Tty {
             })
             .unwrap();
 
-        let drm_lease_state = DrmLeaseState::new::<State>(&niri.display_handle, &node)
-            .map_err(|err| warn!("error initializing DRM leasing for {node}: {err:?}"))
-            .ok();
+        let drm_lease_state = DrmLeaseState::new_with_filter::<State, _>(
+            &niri.display_handle,
+            &node,
+            crate::niri::client_is_unrestricted,
+        )
+        .map_err(|err| warn!("error initializing DRM leasing for {node}: {err:?}"))
+        .ok();
 
         let device = OutputDevice {
             token,
@@ -1556,6 +1563,7 @@ impl Tty {
 
         let vblank_frame_name =
             tracy_client::FrameName::new_leak(format!("vblank on {connector_name}"));
+        #[cfg(feature = "profile-with-tracy")]
         let time_since_presentation_plot_name = tracy_client::PlotName::new_leak(format!(
             "{connector_name} time since presentation, ms"
         ));
@@ -1567,6 +1575,7 @@ impl Tty {
 
         let surface = Surface {
             name: output_name,
+            output: output.clone(),
             connector: connector.handle(),
             compositor,
             dmabuf_feedback,
@@ -1574,6 +1583,7 @@ impl Tty {
             pending_gamma_change: None,
             vblank_frame: None,
             vblank_frame_name,
+            #[cfg(feature = "profile-with-tracy")]
             time_since_presentation_plot_name,
             presentation_misprediction_plot_name,
             sequence_delta_plot_name,
@@ -1631,6 +1641,10 @@ impl Tty {
 
             return;
         };
+
+        if let Some(mut gamma) = surface.gamma_props {
+            gamma.destroy_previous_blob(&device.drm);
+        }
 
         debug!("disconnecting connector: {:?}", surface.name.connector);
 
@@ -1693,39 +1707,31 @@ impl Tty {
             presentation_time
         };
 
-        let message = if presentation_time.is_zero() {
-            format!("vblank on {name}, presentation time unknown")
-        } else if presentation_time > now {
-            let diff = presentation_time - now;
-            tracy_client::Client::running().unwrap().plot(
-                surface.time_since_presentation_plot_name,
-                -diff.as_secs_f64() * 1000.,
-            );
-            format!("vblank on {name}, presentation is {diff:?} later")
-        } else {
-            let diff = now - presentation_time;
-            tracy_client::Client::running().unwrap().plot(
-                surface.time_since_presentation_plot_name,
-                diff.as_secs_f64() * 1000.,
-            );
-            format!("vblank on {name}, presentation was {diff:?} ago")
-        };
-        tracy_client::Client::running()
-            .unwrap()
-            .message(&message, 0);
+        #[cfg(feature = "profile-with-tracy")]
+        {
+            let message = if presentation_time.is_zero() {
+                format!("vblank on {name}, presentation time unknown")
+            } else if presentation_time > now {
+                let diff = presentation_time - now;
+                tracy_client::Client::running().unwrap().plot(
+                    surface.time_since_presentation_plot_name,
+                    -diff.as_secs_f64() * 1000.,
+                );
+                format!("vblank on {name}, presentation is {diff:?} later")
+            } else {
+                let diff = now - presentation_time;
+                tracy_client::Client::running().unwrap().plot(
+                    surface.time_since_presentation_plot_name,
+                    diff.as_secs_f64() * 1000.,
+                );
+                format!("vblank on {name}, presentation was {diff:?} ago")
+            };
+            tracy_client::Client::running()
+                .unwrap()
+                .message(&message, 0);
+        }
 
-        let Some(output) = niri
-            .global_space
-            .outputs()
-            .find(|output| {
-                let tty_state: &TtyOutputState = output.user_data().get().unwrap();
-                tty_state.node == node && tty_state.crtc == crtc
-            })
-            .cloned()
-        else {
-            error!("missing output in global space for {name}");
-            return;
-        };
+        let output = surface.output.clone();
 
         let Some(output_state) = niri.output_state.get_mut(&output) else {
             error!("missing output state for {name}");
@@ -1925,7 +1931,10 @@ impl Tty {
         // Visualize the damage, if enabled.
         if niri.debug_draw_damage {
             let output_state = niri.output_state.get_mut(output).unwrap();
-            draw_damage(&mut output_state.debug_damage_tracker, &mut elements);
+            let tracker = output_state
+                .debug_damage_tracker
+                .get_or_insert_with(|| OutputDamageTracker::from_output(output));
+            draw_damage(tracker, &mut elements);
         }
 
         // Overlay planes are disabled by default as they cause weird performance issues on my
@@ -1979,12 +1988,12 @@ impl Tty {
                     }
                 }
 
-                niri.update_primary_scanout_output(output, &res.states);
-                if let Some(dmabuf_feedback) = surface.dmabuf_feedback.as_ref() {
-                    niri.send_dmabuf_feedbacks(output, dmabuf_feedback, &res.states);
-                }
-
                 if !res.is_empty {
+                    niri.update_primary_scanout_output(output, &res.states);
+                    if let Some(dmabuf_feedback) = surface.dmabuf_feedback.as_ref() {
+                        niri.send_dmabuf_feedbacks(output, dmabuf_feedback, &res.states);
+                    }
+
                     let presentation_feedbacks =
                         niri.take_presentation_feedbacks(output, &res.states);
                     let data = (presentation_feedbacks, target_presentation_time);
@@ -2311,24 +2320,33 @@ impl Tty {
         if output_state.frame_clock.vrr() == enable_vrr {
             return;
         }
-        for (&node, device) in self.devices.iter_mut() {
-            for (&crtc, surface) in device.surfaces.iter_mut() {
-                let tty_state: &TtyOutputState = output.user_data().get().unwrap();
-                if tty_state.node == node && tty_state.crtc == crtc {
-                    let word = if enable_vrr { "enabling" } else { "disabling" };
-                    if let Err(err) = surface.compositor.use_vrr(enable_vrr) {
-                        warn!(
-                            "output {:?}: error {} VRR: {err:?}",
-                            surface.name.connector, word
-                        );
-                    }
-                    output_state
-                        .frame_clock
-                        .set_vrr(surface.compositor.vrr_enabled());
 
-                    self.refresh_ipc_outputs(niri);
-                    return;
-                }
+        let tty_state: &TtyOutputState = output.user_data().get().unwrap();
+        let node = tty_state.node;
+        let crtc = tty_state.crtc;
+        let Some(device) = self.devices.get_mut(&node) else {
+            return;
+        };
+        let Some(surface) = device.surfaces.get_mut(&crtc) else {
+            return;
+        };
+
+        let word = if enable_vrr { "enabling" } else { "disabling" };
+        if let Err(err) = surface.compositor.use_vrr(enable_vrr) {
+            warn!(
+                "output {:?}: error {} VRR: {err:?}",
+                surface.name.connector, word
+            );
+        }
+        let vrr_enabled = surface.compositor.vrr_enabled();
+        output_state.frame_clock.set_vrr(vrr_enabled);
+
+        // Update only this output's vrr_enabled in ipc_outputs instead of re-querying all
+        // connector DRM properties across every device.
+        if let Some(output_id) = device.known_crtcs.get(&crtc).map(|info| info.id) {
+            if let Some(ipc_out) = self.ipc_outputs.lock().unwrap().get_mut(&output_id) {
+                ipc_out.vrr_enabled = vrr_enabled;
+                niri.ipc_outputs_changed = true;
             }
         }
     }
@@ -2482,11 +2500,14 @@ impl Tty {
                     },
                 };
 
-                if let Ok(mut props) = ConnectorProperties::try_new(&device.drm, surface.connector)
-                {
-                    set_connector_properties(&mut props, config.max_bpc, false);
-                } else {
-                    warn!("failed to get connector properties");
+                if config.max_bpc.is_some() {
+                    if let Ok(mut props) =
+                        ConnectorProperties::try_new(&device.drm, surface.connector)
+                    {
+                        set_connector_properties(&mut props, config.max_bpc, false);
+                    } else {
+                        warn!("failed to get connector properties");
+                    }
                 }
 
                 let change_mode = surface.compositor.pending_mode() != mode;
@@ -2885,6 +2906,18 @@ impl GammaProps {
         }
 
         Ok(())
+    }
+
+    fn destroy_previous_blob(&mut self, device: &DrmDevice) {
+        if let GammaMode::Lut { previous_blob, .. } | GammaMode::Ctm { previous_blob, .. } =
+            &mut self.mode
+        {
+            if let Some(blob) = previous_blob.take() {
+                if let Err(err) = device.destroy_property_blob(blob.get()) {
+                    warn!("error destroying gamma property blob on disconnect: {err:?}");
+                }
+            }
+        }
     }
 
     fn restore_gamma(&self, device: &DrmDevice) -> anyhow::Result<()> {

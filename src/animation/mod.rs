@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::time::Duration;
 
 use keyframe::functions::{EaseOutCubic, EaseOutQuad};
@@ -19,10 +20,10 @@ pub struct Animation {
     initial_velocity: f64,
     is_off: bool,
     duration: Duration,
-    /// Time until the animation first reaches `to`.
+    /// Time until the animation first reaches `to` (computed lazily for springs).
     ///
     /// Best effort; not always exactly precise.
-    clamped_duration: Duration,
+    clamped_duration: Cell<Option<Duration>>,
     start_time: Duration,
     clock: Clock,
     kind: Kind,
@@ -74,7 +75,7 @@ impl Animation {
         self.is_off = config.off;
         if config.off {
             self.duration = Duration::ZERO;
-            self.clamped_duration = Duration::ZERO;
+            self.clamped_duration.set(Some(Duration::ZERO));
             return;
         }
 
@@ -168,7 +169,7 @@ impl Animation {
             is_off: false,
             duration,
             // Our current curves never overshoot.
-            clamped_duration: duration,
+            clamped_duration: Cell::new(Some(duration)),
             start_time: clock.now(),
             clock,
             kind,
@@ -179,7 +180,6 @@ impl Animation {
         let _span = tracy_client::span!("Animation::spring");
 
         let duration = spring.duration();
-        let clamped_duration = spring.clamped_duration().unwrap_or(duration);
         let kind = Kind::Spring(spring);
 
         Self {
@@ -188,7 +188,8 @@ impl Animation {
             initial_velocity: spring.initial_velocity,
             is_off: false,
             duration,
-            clamped_duration,
+            // Computed lazily only if `is_clamped_done()` / `clamped_value()` is called.
+            clamped_duration: Cell::new(None),
             start_time: clock.now(),
             clock,
             kind,
@@ -223,7 +224,7 @@ impl Animation {
             initial_velocity,
             is_off: false,
             duration,
-            clamped_duration: duration,
+            clamped_duration: Cell::new(Some(duration)),
             start_time: clock.now(),
             clock,
             kind,
@@ -238,12 +239,24 @@ impl Animation {
         self.clock.now() >= self.start_time + self.duration
     }
 
+    fn get_clamped_duration(&self) -> Duration {
+        if let Some(d) = self.clamped_duration.get() {
+            return d;
+        }
+        let d = match self.kind {
+            Kind::Spring(spring) => spring.clamped_duration().unwrap_or(self.duration),
+            _ => self.duration,
+        };
+        self.clamped_duration.set(Some(d));
+        d
+    }
+
     pub fn is_clamped_done(&self) -> bool {
         if self.clock.should_complete_instantly() {
             return true;
         }
 
-        self.clock.now() >= self.start_time + self.clamped_duration
+        self.clock.now() >= self.start_time + self.get_clamped_duration()
     }
 
     pub fn value_at(&self, at: Duration) -> f64 {
@@ -318,10 +331,6 @@ impl Animation {
 
     pub fn start_time(&self) -> Duration {
         self.start_time
-    }
-
-    pub fn end_time(&self) -> Duration {
-        self.start_time + self.duration
     }
 
     pub fn duration(&self) -> Duration {

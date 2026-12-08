@@ -1,5 +1,4 @@
 use std::cmp::{max, min};
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use smithay::utils::{Logical, Physical, Point, Rectangle, Scale};
@@ -91,6 +90,42 @@ impl TransformedRegion {
     }
 }
 
+// Cap complex client-supplied regions to prevent O(N^3) CPU / O(N^2) memory DoS.
+const MAX_REGION_INPUT_RECTS: usize = 256;
+
+fn push_clamped_rect(
+    output: &mut Vec<Rectangle<i32, Logical>>,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+) {
+    if x1 >= x2 || y1 >= y2 {
+        return;
+    }
+
+    // Split across 0 if the span width/height exceeds i32::MAX (e.g., negative to positive)
+    // so `Rectangle::from_extremities` never panics under overflow-checks.
+    let x_splits: &[(i32, i32)] = if i64::from(x2) - i64::from(x1) > i64::from(i32::MAX) {
+        &[(x1, 0), (0, x2)]
+    } else {
+        &[(x1, x2)]
+    };
+    let y_splits: &[(i32, i32)] = if i64::from(y2) - i64::from(y1) > i64::from(i32::MAX) {
+        &[(y1, 0), (0, y2)]
+    } else {
+        &[(y1, y2)]
+    };
+
+    for &(sx1, sx2) in x_splits {
+        for &(sy1, sy2) in y_splits {
+            if sx1 < sx2 && sy1 < sy2 {
+                output.push(Rectangle::from_extremities((sx1, sy1), (sx2, sy2)));
+            }
+        }
+    }
+}
+
 pub fn region_to_non_overlapping_rects(
     region: &RegionAttributes,
     output: &mut Vec<Rectangle<i32, Logical>>,
@@ -99,13 +134,46 @@ pub fn region_to_non_overlapping_rects(
 
     output.clear();
 
-    // Collect all unique Y coordinates.
-    let ys = BTreeSet::from_iter(
-        region
-            .rects
-            .iter()
-            .flat_map(|(_, r)| [r.loc.y, r.loc.y.saturating_add(r.size.h)]),
-    );
+    if region.rects.len() > MAX_REGION_INPUT_RECTS {
+        // Fall back to bounding box of valid Add rects to prevent O(N^3) CPU / O(N^2) memory DoS.
+        let mut bbox: Option<(i32, i32, i32, i32)> = None;
+        for (kind, r) in &region.rects {
+            if !matches!(kind, RectangleKind::Add) || r.size.w <= 0 || r.size.h <= 0 {
+                continue;
+            }
+            let x1 = r.loc.x;
+            let y1 = r.loc.y;
+            let x2 = r.loc.x.saturating_add(r.size.w);
+            let y2 = r.loc.y.saturating_add(r.size.h);
+            if x1 >= x2 || y1 >= y2 {
+                continue;
+            }
+            bbox = Some(match bbox {
+                Some((bx1, by1, bx2, by2)) => (min(bx1, x1), min(by1, y1), max(bx2, x2), max(by2, y2)),
+                None => (x1, y1, x2, y2),
+            });
+        }
+        if let Some((x1, y1, x2, y2)) = bbox {
+            push_clamped_rect(output, x1, y1, x2, y2);
+        }
+        return;
+    }
+
+    // Collect all unique Y coordinates from non-empty rects.
+    let mut ys = Vec::with_capacity(region.rects.len() * 2);
+    for (_, r) in &region.rects {
+        if r.size.w <= 0 || r.size.h <= 0 {
+            continue;
+        }
+        let y1 = r.loc.y;
+        let y2 = r.loc.y.saturating_add(r.size.h);
+        if y1 < y2 {
+            ys.push(y1);
+            ys.push(y2);
+        }
+    }
+    ys.sort_unstable();
+    ys.dedup();
 
     let mut ys = ys.into_iter();
     let Some(mut lo) = ys.next() else {
@@ -121,6 +189,10 @@ pub fn region_to_non_overlapping_rects(
         spans.clear();
 
         'region: for (kind, r) in &region.rects {
+            if r.size.w <= 0 || r.size.h <= 0 {
+                continue;
+            }
+
             // Skip rects that don't overlap with the Y band.
             if hi <= r.loc.y || r.loc.y.saturating_add(r.size.h) <= lo {
                 continue;
@@ -128,8 +200,8 @@ pub fn region_to_non_overlapping_rects(
 
             let mut x1 = r.loc.x;
             let mut x2 = r.loc.x.saturating_add(r.size.w);
-            if x1 == x2 {
-                // Empty rect.
+            if x1 >= x2 {
+                // Empty or degenerate rect.
                 continue;
             }
 
@@ -187,7 +259,7 @@ pub fn region_to_non_overlapping_rects(
         }
 
         for (x1, x2) in spans.drain(..) {
-            output.push(Rectangle::from_extremities((x1, lo), (x2, hi)));
+            push_clamped_rect(output, x1, lo, x2, hi);
         }
 
         lo = hi;
@@ -301,6 +373,65 @@ mod tests {
         let mut output = Vec::new();
         region_to_non_overlapping_rects(&region, &mut output);
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn test_negative_size_and_signed_overflow_safe() {
+        // Negative width/height (which can arrive on the wire in release builds) must be ignored
+        // instead of corrupting sorted spans.
+        let mut neg_w = Size::default();
+        neg_w.w = -5;
+        neg_w.h = 10;
+        let mut neg_h = Size::default();
+        neg_h.w = 10;
+        neg_h.h = -5;
+        let region = RegionAttributes {
+            rects: vec![
+                (RectangleKind::Add, Rectangle::new(Point::new(10, 10), neg_w)),
+                (RectangleKind::Add, Rectangle::new(Point::new(10, 10), neg_h)),
+                // Overlapping rects spanning negative to i32::MAX must not panic under
+                // overflow-checks when constructing output rectangles.
+                (
+                    RectangleKind::Add,
+                    Rectangle::new(Point::new(-100, 0), Size::new(i32::MAX, 10)),
+                ),
+                (
+                    RectangleKind::Add,
+                    Rectangle::new(Point::new(100, 0), Size::new(i32::MAX, 10)),
+                ),
+            ],
+        };
+
+        let mut output = Vec::new();
+        region_to_non_overlapping_rects(&region, &mut output);
+        assert!(!output.is_empty());
+        for i in 0..output.len() {
+            assert!(!output[i].is_empty());
+            for j in (i + 1)..output.len() {
+                assert!(!output[i].overlaps(output[j]));
+            }
+        }
+    }
+
+    #[test]
+    fn test_large_region_bounded() {
+        let rects = (0..500)
+            .map(|i| {
+                (
+                    RectangleKind::Add,
+                    Rectangle::new(Point::new(i * 2, i * 2), Size::new(10, 10)),
+                )
+            })
+            .collect();
+        let region = RegionAttributes { rects };
+        let mut output = Vec::new();
+        region_to_non_overlapping_rects(&region, &mut output);
+        // Falls back to bounding box instead of O(N^2) output explosion.
+        assert_eq!(output.len(), 1);
+        assert_eq!(
+            output[0],
+            Rectangle::from_extremities((0, 0), (499 * 2 + 10, 499 * 2 + 10))
+        );
     }
 
     proptest! {

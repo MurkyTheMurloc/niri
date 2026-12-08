@@ -1,5 +1,5 @@
 use std::os::fd::BorrowedFd;
-use std::{ptr, slice};
+use std::ptr;
 
 use anyhow::{ensure, Context as _};
 use smithay::reexports::rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
@@ -39,18 +39,30 @@ impl ShmMapping {
     pub(super) fn copy_frame(&self, bytes: &[u8]) {
         let _span = tracy_client::span!();
 
-        // SAFETY: The constructor's contract keeps the memory valid and ensures
-        // exclusive access during this write. No references into the mapping escape.
-        let buffer = unsafe { slice::from_raw_parts_mut(self.address.cast::<u8>(), self.len) };
-        buffer.copy_from_slice(bytes);
+        if bytes.len() != self.len {
+            warn!(
+                "SHM frame size mismatch: got {} bytes, expected {}",
+                bytes.len(),
+                self.len
+            );
+            return;
+        }
+
+        // SAFETY: The constructor verified `self.len` and mapped `self.address` RW.
+        // We write via raw pointer rather than materializing `&mut [u8]` over `MAP_SHARED`.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), self.address.cast::<u8>(), self.len);
+        }
     }
 
     pub(super) fn clear(&self) {
         let _span = tracy_client::span!();
 
-        // SAFETY: As in copy_frame, the mapping is valid and exclusively accessed.
-        let buffer = unsafe { slice::from_raw_parts_mut(self.address.cast::<u8>(), self.len) };
-        buffer.fill(0);
+        // SAFETY: The constructor verified `self.len` and mapped `self.address` RW.
+        // We zero via raw pointer rather than materializing `&mut [u8]` over `MAP_SHARED`.
+        unsafe {
+            ptr::write_bytes(self.address.cast::<u8>(), 0, self.len);
+        }
     }
 }
 

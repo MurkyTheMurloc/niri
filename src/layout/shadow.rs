@@ -6,11 +6,21 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::shadow::ShadowRenderElement;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ShadowParams {
+    win_size: Size<f64, Logical>,
+    is_active: bool,
+    radius: CornerRadius,
+    scale: f64,
+    alpha: f32,
+}
+
 #[derive(Debug)]
 pub struct Shadow {
     shader_rects: Vec<Rectangle<f64, Logical>>,
     shaders: Vec<ShadowRenderElement>,
     config: niri_config::Shadow,
+    last_params: Option<ShadowParams>,
 }
 
 impl Shadow {
@@ -19,11 +29,19 @@ impl Shadow {
             shader_rects: Vec::new(),
             shaders: Vec::new(),
             config,
+            last_params: None,
         }
     }
 
     pub fn update_config(&mut self, config: niri_config::Shadow) {
-        self.config = config;
+        if self.config != config {
+            self.config = config;
+            self.last_params = None;
+            if !self.config.on {
+                self.shader_rects.clear();
+                self.shaders.clear();
+            }
+        }
     }
 
     pub fn update_shaders(&mut self) {
@@ -40,6 +58,26 @@ impl Shadow {
         scale: f64,
         alpha: f32,
     ) {
+        if !self.config.on {
+            if !self.shader_rects.is_empty() {
+                self.shader_rects.clear();
+                self.shaders.clear();
+            }
+            self.last_params = None;
+            return;
+        }
+
+        let params = ShadowParams {
+            win_size,
+            is_active,
+            radius,
+            scale,
+            alpha,
+        };
+        if self.last_params == Some(params) {
+            return;
+        }
+        self.last_params = Some(params);
         let ceil = |logical: f64| (logical * scale).ceil() / scale;
 
         // All of this stuff should end up aligned to physical pixels because:

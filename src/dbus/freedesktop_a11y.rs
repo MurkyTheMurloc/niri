@@ -3,6 +3,7 @@
 // - https://gitlab.gnome.org/GNOME/mutter/-/blob/cbb7295ac1f93a2dfd55a7c0544688e7e5c4d2e2/src/backends/meta-a11y-manager.c
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -54,6 +55,7 @@ struct KeyboardClient {
 #[derive(Clone, Default)]
 pub struct KeyboardMonitor {
     data: Arc<Mutex<KeyboardData>>,
+    is_active: Arc<AtomicBool>,
     iface: Arc<OnceLock<InterfaceRef<Self>>>,
 }
 
@@ -86,6 +88,7 @@ pub struct PointerAppData {
 #[derive(Clone)]
 pub struct PointerLocator {
     data: Arc<Mutex<PointerData>>,
+    has_clients: Arc<AtomicBool>,
     iface: Arc<OnceLock<InterfaceRef<Self>>>,
     to_niri: calloop::channel::Sender<A11yManagerToNiri>,
     from_niri: async_channel::Receiver<NiriToA11yManager>,
@@ -124,6 +127,7 @@ impl KeyboardMonitor {
         let mut data = self.data.lock().unwrap();
         let client = data.clients.entry(sender).or_default();
         client.grabbed = true;
+        self.is_active.store(true, Ordering::Release);
 
         Ok(())
     }
@@ -165,6 +169,7 @@ impl KeyboardMonitor {
         let mut data = self.data.lock().unwrap();
         let client = data.clients.entry(sender).or_default();
         client.watched = true;
+        self.is_active.store(true, Ordering::Release);
 
         Ok(())
     }
@@ -227,6 +232,7 @@ impl KeyboardMonitor {
             Vec::from_iter(keystrokes.into_iter().map(|(k, v)| (Keysym::new(k), v)));
 
         data.rebuild_grabbed_mods();
+        self.is_active.store(true, Ordering::Release);
 
         Ok(())
     }
@@ -250,6 +256,11 @@ impl KeyboardMonitor {
 }
 
 impl KeyboardMonitor {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.is_active.load(Ordering::Acquire)
+    }
+
     pub fn process_key(
         &self,
         repeat_delay: Duration,
@@ -323,6 +334,9 @@ impl KeyboardMonitor {
             if data.suppressed_keys.remove(&keysym) {
                 trace!("blocking release for previously suppressed key: {keysym:?}");
                 block = true;
+                if data.clients.is_empty() && data.suppressed_keys.is_empty() {
+                    self.is_active.store(false, Ordering::Release);
+                }
             }
         } else if data.suppressed_keys.contains(&keysym) {
             // Second press for an already-pressed key, e.g. from two keyboards.
@@ -463,6 +477,7 @@ impl PointerLocator {
             trace!("enabling pointer position notifications for {sender}");
             data.clients.insert(sender);
         }
+        self.has_clients.store(true, Ordering::Release);
 
         rv
     }
@@ -482,6 +497,10 @@ impl PointerLocator {
 
 impl PointerLocator {
     fn notify_pointer_position_changed(&self) {
+        if !self.has_clients.load(Ordering::Acquire) {
+            return;
+        }
+
         let mut ctxt = self.iface.get().unwrap().signal_emitter().clone();
 
         let mut data = self.data.lock().unwrap();
@@ -499,13 +518,16 @@ impl PointerLocator {
 
         // They will need to QueryPointer again to subscribe for the next signal.
         data.clients.clear();
+        self.has_clients.store(false, Ordering::Release);
     }
 }
 
 async fn monitor_disappeared_clients(
     conn: &zbus::Connection,
     kb_data: Arc<Mutex<KeyboardData>>,
+    kb_is_active: Arc<AtomicBool>,
     pointer_data: Arc<Mutex<PointerData>>,
+    pointer_has_clients: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let proxy = fdo::DBusProxy::new(conn)
         .await
@@ -538,10 +560,16 @@ async fn monitor_disappeared_clients(
                 let mut data = kb_data.lock().unwrap();
                 data.clients.remove(&name);
                 data.rebuild_grabbed_mods();
+                if data.clients.is_empty() && data.suppressed_keys.is_empty() {
+                    kb_is_active.store(false, Ordering::Release);
+                }
             }
             {
                 let mut data = pointer_data.lock().unwrap();
                 data.clients.remove(&name);
+                if data.clients.is_empty() {
+                    pointer_has_clients.store(false, Ordering::Release);
+                }
             }
         } else {
             error!("non-null new_owner should've been filtered out");
@@ -560,6 +588,7 @@ impl Manager {
             keyboard_monitor: KeyboardMonitor::default(),
             pointer_locator: PointerLocator {
                 data: Default::default(),
+                has_clients: Arc::new(AtomicBool::new(false)),
                 iface: Default::default(),
                 to_niri,
                 from_niri,
@@ -590,13 +619,20 @@ impl Manager {
         let _ = self.pointer_locator.iface.set(iface);
 
         let kb_data = self.keyboard_monitor.data.clone();
+        let kb_is_active = self.keyboard_monitor.is_active.clone();
         let pointer_data = self.pointer_locator.data.clone();
+        let pointer_has_clients = self.pointer_locator.has_clients.clone();
 
         let async_conn = conn.inner().clone();
         let future = async move {
-            if let Err(err) =
-                monitor_disappeared_clients(&async_conn, kb_data.clone(), pointer_data.clone())
-                    .await
+            if let Err(err) = monitor_disappeared_clients(
+                &async_conn,
+                kb_data.clone(),
+                kb_is_active.clone(),
+                pointer_data.clone(),
+                pointer_has_clients.clone(),
+            )
+            .await
             {
                 warn!("error monitoring keyboard monitor clients: {err:?}");
 
@@ -609,10 +645,14 @@ impl Manager {
                     let mut data = kb_data.lock().unwrap();
                     data.clients.clear();
                     data.rebuild_grabbed_mods();
+                    if data.suppressed_keys.is_empty() {
+                        kb_is_active.store(false, Ordering::Release);
+                    }
                 }
                 {
                     let mut data = pointer_data.lock().unwrap();
                     data.clients.clear();
+                    pointer_has_clients.store(false, Ordering::Release);
                 }
             }
         };
@@ -633,7 +673,10 @@ impl State {
         keycode: Keycode,
         state: KeyState,
     ) -> KbMonBlock {
-        if self.niri.a11y_manager.is_none() {
+        let Some(manager) = &self.niri.a11y_manager else {
+            return KbMonBlock::Pass;
+        };
+        if !manager.keyboard_monitor.is_active() {
             return KbMonBlock::Pass;
         }
 

@@ -1,7 +1,7 @@
 use std::iter::zip;
 
 use niri_config::{CornerRadius, Gradient, GradientRelativeTo};
-use smithay::backend::renderer::element::{Element as _, Kind};
+use smithay::backend::renderer::element::Kind;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use crate::niri_render_elements;
@@ -9,17 +9,50 @@ use crate::render_helpers::border::BorderRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 
+type BorderSolidData = (
+    [SolidColorBuffer; 8],
+    [Point<f64, Logical>; 8],
+    [Size<f64, Logical>; 8],
+);
+
+#[derive(Debug, Default)]
+enum SolidBuffers {
+    #[default]
+    Empty,
+    Single {
+        buf: SolidColorBuffer,
+        loc: Point<f64, Logical>,
+        size: Size<f64, Logical>,
+    },
+    Border(Box<BorderSolidData>),
+}
+
+#[derive(Debug, PartialEq)]
+struct FocusRingParams {
+    win_size: Size<f64, Logical>,
+    is_active: bool,
+    is_border: bool,
+    is_urgent: bool,
+    view_rect: Option<Rectangle<f64, Logical>>,
+    radius: CornerRadius,
+    scale: f64,
+    alpha: f32,
+}
+
 #[derive(Debug)]
 pub struct FocusRing {
-    buffers: [SolidColorBuffer; 8],
-    locations: [Point<f64, Logical>; 8],
-    sizes: [Size<f64, Logical>; 8],
-    borders: [BorderRenderElement; 8],
+    solids: SolidBuffers,
+    // Lazily allocated: 0 elements when off or solid-color, 1 when focus ring,
+    // 4 when solid-color rounded border (corners only), 8 when gradient border.
+    borders: Vec<BorderRenderElement>,
     full_size: Size<f64, Logical>,
+    alpha: f32,
     is_border: bool,
     use_border_shader: bool,
+    use_gradient: bool,
     config: niri_config::FocusRing,
     thicken_corners: bool,
+    last_params: Option<FocusRingParams>,
 }
 
 niri_render_elements! {
@@ -32,20 +65,29 @@ niri_render_elements! {
 impl FocusRing {
     pub fn new(config: niri_config::FocusRing) -> Self {
         Self {
-            buffers: Default::default(),
-            locations: Default::default(),
-            sizes: Default::default(),
-            borders: Default::default(),
+            solids: SolidBuffers::Empty,
+            borders: Vec::new(),
             full_size: Default::default(),
+            alpha: 1.,
             is_border: false,
             use_border_shader: false,
+            use_gradient: false,
             config,
             thicken_corners: true,
+            last_params: None,
         }
     }
 
     pub fn update_config(&mut self, config: niri_config::FocusRing) {
+        if self.config == config {
+            return;
+        }
         self.config = config;
+        self.last_params = None;
+        if self.config.off {
+            self.borders.clear();
+            self.solids = SolidBuffers::Empty;
+        }
     }
 
     pub fn update_shaders(&mut self) {
@@ -65,9 +107,54 @@ impl FocusRing {
         scale: f64,
         alpha: f32,
     ) {
+        if self.config.off {
+            if !self.borders.is_empty() {
+                self.borders.clear();
+            }
+            if !matches!(self.solids, SolidBuffers::Empty) {
+                self.solids = SolidBuffers::Empty;
+            }
+            self.last_params = None;
+            return;
+        }
+
+        let gradient_opt = if is_urgent {
+            self.config.urgent_gradient
+        } else if is_active {
+            self.config.active_gradient
+        } else {
+            self.config.inactive_gradient
+        };
+
+        let needs_view_rect = gradient_opt
+            .is_some_and(|g| g.relative_to == GradientRelativeTo::WorkspaceView);
+        let params = FocusRingParams {
+            win_size,
+            is_active,
+            is_border,
+            is_urgent,
+            view_rect: needs_view_rect.then_some(view_rect),
+            radius,
+            scale,
+            alpha,
+        };
+        if self.last_params.as_ref() == Some(&params) {
+            return;
+        }
+        self.last_params = Some(params);
+
         let width = self.config.width;
         self.full_size = win_size + Size::from((width, width)).upscale(2.);
         self.is_border = is_border;
+        self.alpha = alpha;
+
+        if is_border && width == 0. {
+            if !self.borders.is_empty() {
+                self.borders.clear();
+            }
+            self.solids = SolidBuffers::Empty;
+            return;
+        }
 
         let color = if is_urgent {
             self.config.urgent_color
@@ -77,24 +164,13 @@ impl FocusRing {
             self.config.inactive_color
         };
 
-        for buf in &mut self.buffers {
-            buf.set_color(color);
-        }
-
         let radius = radius.fit_to(self.full_size.w as f32, self.full_size.h as f32);
 
-        let gradient = if is_urgent {
-            self.config.urgent_gradient
-        } else if is_active {
-            self.config.active_gradient
-        } else {
-            self.config.inactive_gradient
-        };
-
-        self.use_border_shader = radius != CornerRadius::default() || gradient.is_some();
+        self.use_gradient = gradient_opt.is_some();
+        self.use_border_shader = radius != CornerRadius::default() || self.use_gradient;
 
         // Set the defaults for solid color + rounded corners.
-        let gradient = gradient.unwrap_or_else(|| Gradient::from(color));
+        let gradient = gradient_opt.unwrap_or_else(|| Gradient::from(color));
 
         let full_rect = Rectangle::new(Point::from((-width, -width)), self.full_size);
         let gradient_area = match gradient.relative_to {
@@ -138,79 +214,116 @@ impl FocusRing {
                 ),
             );
 
+            if !matches!(self.solids, SolidBuffers::Border(_)) {
+                self.solids = SolidBuffers::Border(Box::default());
+            }
+            let SolidBuffers::Border(border_data) = &mut self.solids else {
+                unreachable!()
+            };
+            let (buffers, locations, sizes) = &mut **border_data;
+
             // Top edge.
-            self.sizes[0] = Size::from((win_size.w + width * 2. - top_left - top_right, width));
-            self.locations[0] = Point::from((-width + top_left, -width));
+            sizes[0] = Size::from((win_size.w + width * 2. - top_left - top_right, width));
+            locations[0] = Point::from((-width + top_left, -width));
 
             // Bottom edge.
-            self.sizes[1] =
+            sizes[1] =
                 Size::from((win_size.w + width * 2. - bottom_left - bottom_right, width));
-            self.locations[1] = Point::from((-width + bottom_left, win_size.h));
+            locations[1] = Point::from((-width + bottom_left, win_size.h));
 
             // Left edge.
-            self.sizes[2] = Size::from((width, win_size.h + width * 2. - top_left - bottom_left));
-            self.locations[2] = Point::from((-width, -width + top_left));
+            sizes[2] = Size::from((width, win_size.h + width * 2. - top_left - bottom_left));
+            locations[2] = Point::from((-width, -width + top_left));
 
             // Right edge.
-            self.sizes[3] = Size::from((width, win_size.h + width * 2. - top_right - bottom_right));
-            self.locations[3] = Point::from((win_size.w, -width + top_right));
+            sizes[3] = Size::from((width, win_size.h + width * 2. - top_right - bottom_right));
+            locations[3] = Point::from((win_size.w, -width + top_right));
 
             // Top-left corner.
-            self.sizes[4] = Size::from((top_left, top_left));
-            self.locations[4] = Point::from((-width, -width));
+            sizes[4] = Size::from((top_left, top_left));
+            locations[4] = Point::from((-width, -width));
 
             // Top-right corner.
-            self.sizes[5] = Size::from((top_right, top_right));
-            self.locations[5] = Point::from((win_size.w + width - top_right, -width));
+            sizes[5] = Size::from((top_right, top_right));
+            locations[5] = Point::from((win_size.w + width - top_right, -width));
 
             // Bottom-right corner.
-            self.sizes[6] = Size::from((bottom_right, bottom_right));
-            self.locations[6] = Point::from((
+            sizes[6] = Size::from((bottom_right, bottom_right));
+            locations[6] = Point::from((
                 win_size.w + width - bottom_right,
                 win_size.h + width - bottom_right,
             ));
 
             // Bottom-left corner.
-            self.sizes[7] = Size::from((bottom_left, bottom_left));
-            self.locations[7] = Point::from((-width, win_size.h + width - bottom_left));
+            sizes[7] = Size::from((bottom_left, bottom_left));
+            locations[7] = Point::from((-width, win_size.h + width - bottom_left));
 
-            for (buf, size) in zip(&mut self.buffers, self.sizes) {
+            for (buf, size) in zip(buffers.iter_mut(), *sizes) {
+                buf.set_color(color);
                 buf.resize(size);
             }
 
-            for (border, (loc, size)) in zip(&mut self.borders, zip(self.locations, self.sizes)) {
-                border.update(
-                    size,
-                    Rectangle::new(gradient_area.loc - loc, gradient_area.size),
+            if self.use_border_shader {
+                // When using a solid color (no gradient) with rounded corners, straight edges 0..4
+                // are pure solid rectangles and only the 4 corners (4..8) need the SDF shader.
+                let (border_count, piece_offset) = if self.use_gradient { (8, 0) } else { (4, 4) };
+                self.borders
+                    .resize_with(border_count, BorderRenderElement::empty);
+                for (border, (loc, size)) in zip(
+                    &mut self.borders,
+                    zip(&locations[piece_offset..], &sizes[piece_offset..]),
+                ) {
+                    border.update(
+                        *size,
+                        Rectangle::new(gradient_area.loc - *loc, gradient_area.size),
+                        gradient.in_,
+                        gradient.from,
+                        gradient.to,
+                        ((gradient.angle as f32) - 90.).to_radians(),
+                        Rectangle::new(full_rect.loc - *loc, full_rect.size),
+                        rounded_corner_border_width,
+                        radius,
+                        scale as f32,
+                        alpha,
+                    );
+                }
+            } else if !self.borders.is_empty() {
+                self.borders.clear();
+            }
+        } else {
+            if !matches!(self.solids, SolidBuffers::Single { .. }) {
+                self.solids = SolidBuffers::Single {
+                    buf: SolidColorBuffer::default(),
+                    loc: Default::default(),
+                    size: Default::default(),
+                };
+            }
+            let SolidBuffers::Single { buf, loc, size } = &mut self.solids else {
+                unreachable!()
+            };
+            *size = self.full_size;
+            buf.set_color(color);
+            buf.resize(*size);
+            *loc = Point::from((-width, -width));
+
+            if self.use_border_shader {
+                self.borders.resize_with(1, BorderRenderElement::empty);
+                self.borders[0].update(
+                    *size,
+                    Rectangle::new(gradient_area.loc - *loc, gradient_area.size),
                     gradient.in_,
                     gradient.from,
                     gradient.to,
                     ((gradient.angle as f32) - 90.).to_radians(),
-                    Rectangle::new(full_rect.loc - loc, full_rect.size),
+                    Rectangle::new(full_rect.loc - *loc, full_rect.size),
                     rounded_corner_border_width,
                     radius,
                     scale as f32,
                     alpha,
                 );
+            } else if !self.borders.is_empty() {
+                self.borders.clear();
             }
-        } else {
-            self.sizes[0] = self.full_size;
-            self.buffers[0].resize(self.sizes[0]);
-            self.locations[0] = Point::from((-width, -width));
-
-            self.borders[0].update(
-                self.sizes[0],
-                Rectangle::new(gradient_area.loc - self.locations[0], gradient_area.size),
-                gradient.in_,
-                gradient.from,
-                gradient.to,
-                ((gradient.angle as f32) - 90.).to_radians(),
-                Rectangle::new(full_rect.loc - self.locations[0], full_rect.size),
-                rounded_corner_border_width,
-                radius,
-                scale as f32,
-                alpha,
-            );
         }
     }
 
@@ -224,36 +337,70 @@ impl FocusRing {
             return;
         }
 
-        let border_width = -self.locations[0].y;
-
         // If drawing as a border with width = 0, then there's nothing to draw.
-        if self.is_border && border_width == 0. {
+        if self.is_border && self.config.width == 0. {
             return;
         }
 
-        let has_border_shader = BorderRenderElement::has_shader(renderer);
+        let use_shader = self.use_border_shader && BorderRenderElement::has_shader(renderer);
 
-        let mut push = |buffer, border: &BorderRenderElement, location: Point<f64, Logical>| {
-            let elem = if self.use_border_shader && has_border_shader {
-                border.clone().with_location(location).into()
-            } else {
-                let alpha = border.alpha();
-                SolidColorRenderElement::from_buffer(buffer, location, alpha, Kind::Unspecified)
-                    .into()
-            };
-            push(elem);
-        };
-
-        if self.is_border {
-            for ((buf, border), loc) in zip(zip(&self.buffers, &self.borders), self.locations) {
-                push(buf, border, location + loc);
+        match &self.solids {
+            SolidBuffers::Empty => (),
+            SolidBuffers::Border(border_data) => {
+                let (buffers, locations, _) = &**border_data;
+                if use_shader {
+                    if self.use_gradient {
+                        for (border, loc) in zip(&self.borders, *locations) {
+                            push(border.clone().with_location(location + loc).into());
+                        }
+                    } else {
+                        // Straight edges 0..4 as fast solid rects; corners 4..8 via SDF shader.
+                        for (buf, loc) in zip(&buffers[..4], &locations[..4]) {
+                            push(
+                                SolidColorRenderElement::from_buffer(
+                                    buf,
+                                    location + *loc,
+                                    self.alpha,
+                                    Kind::Unspecified,
+                                )
+                                .into(),
+                            );
+                        }
+                        for (border, loc) in zip(&self.borders, &locations[4..]) {
+                            push(border.clone().with_location(location + *loc).into());
+                        }
+                    }
+                } else {
+                    for (buf, loc) in zip(buffers, *locations) {
+                        push(
+                            SolidColorRenderElement::from_buffer(
+                                buf,
+                                location + loc,
+                                self.alpha,
+                                Kind::Unspecified,
+                            )
+                            .into(),
+                        );
+                    }
+                }
             }
-        } else {
-            push(
-                &self.buffers[0],
-                &self.borders[0],
-                location + self.locations[0],
-            );
+            SolidBuffers::Single { buf, loc, .. } => {
+                if use_shader {
+                    if let Some(border) = self.borders.first() {
+                        push(border.clone().with_location(location + *loc).into());
+                    }
+                } else {
+                    push(
+                        SolidColorRenderElement::from_buffer(
+                            buf,
+                            location + *loc,
+                            self.alpha,
+                            Kind::Unspecified,
+                        )
+                        .into(),
+                    );
+                }
+            }
         }
     }
 
@@ -266,7 +413,10 @@ impl FocusRing {
     }
 
     pub fn set_thicken_corners(&mut self, value: bool) {
-        self.thicken_corners = value;
+        if self.thicken_corners != value {
+            self.thicken_corners = value;
+            self.last_params = None;
+        }
     }
 
     pub fn config(&self) -> &niri_config::FocusRing {

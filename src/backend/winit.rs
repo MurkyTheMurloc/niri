@@ -342,16 +342,16 @@ impl Winit {
         // Visualize the damage, if enabled.
         if niri.debug_draw_damage {
             let output_state = niri.output_state.get_mut(output).unwrap();
-            draw_damage(&mut output_state.debug_damage_tracker, &mut elements);
+            let tracker = output_state
+                .debug_damage_tracker
+                .get_or_insert_with(|| OutputDamageTracker::from_output(output));
+            draw_damage(tracker, &mut elements);
         }
 
         // Hand them over to winit.
         let res = {
+            let age = self.backend.buffer_age().unwrap_or(0);
             let (renderer, mut framebuffer) = self.backend.bind().unwrap();
-            // FIXME: currently impossible to call due to a mutable borrow.
-            //
-            // let age = self.backend.buffer_age().unwrap();
-            let age = 0;
             self.damage_tracker
                 .render_output(renderer, &mut framebuffer, age, &elements, Color32F::BLACK)
                 .unwrap()

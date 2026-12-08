@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +39,9 @@ fn screencopy_shm_buffer_stride(size: Size<i32, Physical>) -> i32 {
 /// requested for this timeout, consider the screencast finished.
 const CAST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum number of concurrent pending or queued screencopy frames per manager.
+const MAX_PENDING_SCREENCOPY_FRAMES: usize = 64;
+
 pub struct ScreencopyQueue {
     /// Credentials of this wlr-screencopy client, if known.
     credentials: Option<Credentials>,
@@ -46,7 +49,7 @@ pub struct ScreencopyQueue {
     /// Frames waiting for the client to call copy or destroy.
     pending_frames: HashSet<ZwlrScreencopyFrameV1>,
     /// Queue of screencopies waiting for a corresponding output redraw with damage.
-    screencopies: Vec<Screencopy>,
+    screencopies: VecDeque<Screencopy>,
     /// Cast tracking, set when the first with_damage request arrives.
     cast: Option<ScreencopyCast>,
 }
@@ -95,7 +98,7 @@ impl ScreencopyQueue {
         Self {
             damage_tracker: OutputDamageTracker::new((0, 0), 1.0, Transform::Normal),
             pending_frames: HashSet::new(),
-            screencopies: Vec::new(),
+            screencopies: VecDeque::new(),
             cast: None,
             credentials,
         }
@@ -120,13 +123,18 @@ impl ScreencopyQueue {
             screencopies,
             ..
         } = self;
-        (damage_tracker, screencopies.first())
+        (damage_tracker, screencopies.front())
     }
 
     pub fn push(&mut self, screencopy: Screencopy) {
         // Screencopy without damage is rendered immediately without the queue.
         if !screencopy.with_damage() {
             error!("only screencopy with damage can be pushed in the queue");
+        }
+
+        if self.screencopies.len() >= MAX_PENDING_SCREENCOPY_FRAMES {
+            warn!("dropping screencopy request: queue limit reached");
+            return;
         }
 
         if let Some(cast) = &mut self.cast {
@@ -140,14 +148,14 @@ impl ScreencopyQueue {
             self.cast = Some(ScreencopyCast::new(output));
         }
 
-        self.screencopies.push(screencopy);
+        self.screencopies.push_back(screencopy);
     }
 
     pub fn pop(&mut self) -> Screencopy {
-        let rv = self.screencopies.remove(0);
+        let rv = self.screencopies.pop_front().unwrap();
 
         let cast = self.cast.as_mut().unwrap();
-        if let Some(first) = self.screencopies.first() {
+        if let Some(first) = self.screencopies.front() {
             // Update cast output (most of the time we expect this to be the same).
             cast.update_output(first.output());
         } else {
@@ -335,7 +343,14 @@ where
                     return;
                 };
 
-                let buffer_size = output.current_mode().unwrap().size;
+                let Some(mode) = output.current_mode() else {
+                    trace!("screencopy client requested output without mode");
+                    let frame = data_init.init(frame, ScreencopyFrameState::Failed);
+                    frame.failed();
+                    return;
+                };
+
+                let buffer_size = mode.size;
                 let region_loc = Point::from((0, 0));
 
                 (frame, overlay_cursor, buffer_size, region_loc, output)
@@ -363,23 +378,37 @@ where
                     return;
                 };
 
-                let output_transform = output.current_transform();
-                let output_physical_size =
-                    output_transform.transform_size(output.current_mode().unwrap().size);
-                let output_rect = Rectangle::from_size(output_physical_size);
-
-                let rect = Rectangle::new(Point::from((x, y)), Size::from((width, height)));
-
-                let output_scale = output.current_scale().fractional_scale();
-                let physical_rect = rect.to_physical_precise_round(output_scale);
-
-                // Clamp captured region to the output.
-                let Some(clamped_rect) = physical_rect.intersection(output_rect) else {
-                    trace!("screencopy client requested region outside of output");
+                let Some(mode) = output.current_mode() else {
+                    trace!("screencopy client requested output without mode");
                     let frame = data_init.init(frame, ScreencopyFrameState::Failed);
                     frame.failed();
                     return;
                 };
+
+                let output_transform = output.current_transform();
+                let output_physical_size = output_transform.transform_size(mode.size);
+                let output_scale = output.current_scale().fractional_scale();
+
+                // Compute and clamp extremities in f64 to avoid signed i32 overflow on
+                // client-supplied coordinates/dimensions.
+                let x1 = (f64::from(x) * output_scale).round();
+                let y1 = (f64::from(y) * output_scale).round();
+                let x2 = ((f64::from(x) + f64::from(width)) * output_scale).round();
+                let y2 = ((f64::from(y) + f64::from(height)) * output_scale).round();
+
+                let cx1 = x1.clamp(0.0, f64::from(output_physical_size.w)) as i32;
+                let cy1 = y1.clamp(0.0, f64::from(output_physical_size.h)) as i32;
+                let cx2 = x2.clamp(0.0, f64::from(output_physical_size.w)) as i32;
+                let cy2 = y2.clamp(0.0, f64::from(output_physical_size.h)) as i32;
+
+                if cx2 <= cx1 || cy2 <= cy1 {
+                    trace!("screencopy client requested region outside of output");
+                    let frame = data_init.init(frame, ScreencopyFrameState::Failed);
+                    frame.failed();
+                    return;
+                }
+
+                let clamped_rect = Rectangle::from_extremities((cx1, cy1), (cx2, cy2));
 
                 let untransformed_rect = output_transform
                     .invert()
@@ -396,6 +425,18 @@ where
             zwlr_screencopy_manager_v1::Request::Destroy => return,
             _ => unreachable!(),
         };
+
+        let Some(queue) = state.screencopy_state().queues.get(manager) else {
+            let frame = data_init.init(frame, ScreencopyFrameState::Failed);
+            frame.failed();
+            return;
+        };
+        if queue.pending_frames.len() >= MAX_PENDING_SCREENCOPY_FRAMES {
+            warn!("rejecting screencopy frame: pending frame limit reached");
+            let frame = data_init.init(frame, ScreencopyFrameState::Failed);
+            frame.failed();
+            return;
+        }
 
         // Create the frame.
         let overlay_cursor = overlay_cursor != 0;
@@ -662,21 +703,26 @@ impl Screencopy {
         self.with_damage
     }
 
-    pub fn damage(&self, damages: impl Iterator<Item = Rectangle<i32, smithay::utils::Buffer>>) {
-        for Rectangle { loc, size } in damages {
-            self.frame
-                .damage(loc.x as u32, loc.y as u32, size.w as u32, size.h as u32);
-        }
-    }
-
     /// Submit the copied content.
-    fn submit(mut self, y_invert: bool, timestamp: Duration) {
+    fn submit(
+        mut self,
+        y_invert: bool,
+        damages: Vec<Rectangle<i32, smithay::utils::Buffer>>,
+        timestamp: Duration,
+    ) {
         // Notify client that buffer is ordinary.
         self.frame.flags(if y_invert {
             Flags::YInvert
         } else {
             Flags::empty()
         });
+
+        // Per wlr-screencopy spec, `damage` events are emitted after `flags` and right before
+        // `ready`, and only when copy succeeded.
+        for Rectangle { loc, size } in damages {
+            self.frame
+                .damage(loc.x as u32, loc.y as u32, size.w as u32, size.h as u32);
+        }
 
         // Notify client about successful copy.
         let tv_sec_hi = (timestamp.as_secs() >> 32) as u32;
@@ -691,18 +737,20 @@ impl Screencopy {
     pub fn submit_after_sync<T>(
         self,
         y_invert: bool,
+        damages: Vec<Rectangle<i32, smithay::utils::Buffer>>,
         sync_point: SyncPoint,
         event_loop: &LoopHandle<'_, T>,
     ) {
         let timestamp = get_monotonic_time();
         match sync_point.export() {
-            None => self.submit(y_invert, timestamp),
+            None => self.submit(y_invert, damages, timestamp),
             Some(sync_fd) => {
                 let source = Generic::new(sync_fd, Interest::READ, Mode::OneShot);
-                let mut screencopy = Some(self);
+                let mut screencopy = Some((self, damages));
                 event_loop
                     .insert_source(source, move |_, _, _| {
-                        screencopy.take().unwrap().submit(y_invert, timestamp);
+                        let (sc, damages) = screencopy.take().unwrap();
+                        sc.submit(y_invert, damages, timestamp);
                         Ok(PostAction::Remove)
                     })
                     .unwrap();

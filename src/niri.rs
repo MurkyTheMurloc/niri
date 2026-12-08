@@ -1,4 +1,4 @@
-use std::cell::{Cell, LazyCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::unix::net::UnixStream;
@@ -18,9 +18,10 @@ use niri_config::input::XkbFile;
 use niri_config::output::MaxBpc;
 use niri_config::window_rule::VrrRule;
 use niri_config::{
-    Bind, Config, FloatOrInt, Key, Modifiers, OutputName, TrackLayout, WarpMouseToFocusMode,
+    Bind, BlockOutTarget, Config, FloatOrInt, Key, OutputName, TrackLayout, WarpMouseToFocusMode,
     WorkspaceReference, Xkb,
 };
+use rustc_hash::FxHashMap;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::input::{InputTime, Keycode};
 use smithay::backend::renderer::damage::OutputDamageTracker;
@@ -125,7 +126,7 @@ use crate::a11y::A11y;
 use crate::animation::Clock;
 use crate::backend::tty::SurfaceDmabufFeedback;
 use crate::backend::{Backend, Headless, RenderResult, Tty, Winit};
-use crate::cursor::{CursorManager, CursorTextureCache, RenderCursor, XCursor};
+use crate::cursor::{CursorManager, RenderCursor};
 #[cfg(feature = "dbus")]
 use crate::dbus::freedesktop_locale1::Locale1ToNiri;
 #[cfg(feature = "dbus")]
@@ -149,7 +150,7 @@ use crate::input::scroll_tracker::ScrollTracker;
 use crate::input::{
     apply_libinput_settings, mods_with_finger_scroll_binds, mods_with_horizontal_wheel_binds,
     mods_with_mouse_binds, mods_with_tablet_stylus_binds, mods_with_vertical_wheel_binds,
-    TabletData,
+    ModifiersSet, TabletData,
 };
 use crate::ipc::server::IpcServer;
 use crate::layer::mapped::LayerSurfaceRenderElement;
@@ -261,26 +262,26 @@ pub struct Niri {
     pub sorted_outputs: Vec<Output>,
 
     // Windows which don't have a buffer attached yet.
-    pub unmapped_windows: HashMap<WlSurface, Unmapped>,
+    pub unmapped_windows: FxHashMap<WlSurface, Unmapped>,
 
     /// Layer surfaces which don't have a buffer attached yet.
     pub unmapped_layer_surfaces: HashSet<WlSurface>,
 
     /// Extra data for mapped layer surfaces.
-    pub mapped_layer_surfaces: HashMap<LayerSurface, MappedLayer>,
+    pub mapped_layer_surfaces: FxHashMap<LayerSurface, MappedLayer>,
 
     // Cached root surface for every surface, so that we can access it in destroyed() where the
     // normal get_parent() is cleared out.
-    pub root_surface: HashMap<WlSurface, WlSurface>,
+    pub root_surface: FxHashMap<WlSurface, WlSurface>,
 
     // Dmabuf readiness pre-commit hook for a surface.
-    pub dmabuf_pre_commit_hook: HashMap<WlSurface, HookId>,
+    pub dmabuf_pre_commit_hook: FxHashMap<WlSurface, HookId>,
 
     /// Clients to notify about their blockers being cleared.
     pub blocker_cleared_tx: Sender<Client>,
     pub blocker_cleared_rx: Receiver<Client>,
 
-    pub output_state: HashMap<Output, OutputState>,
+    pub output_state: FxHashMap<Output, OutputState>,
 
     // When false, we're idling with monitors powered off.
     pub monitors_active: bool,
@@ -400,7 +401,6 @@ pub struct Niri {
     pub configured_keymap: Option<KeymapFile>,
 
     pub cursor_manager: CursorManager,
-    pub cursor_texture_cache: CursorTextureCache,
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub dnd_icon: Option<DndIcon>,
     /// Outputs that the pointer (along with its DnD icon) overlaps.
@@ -431,6 +431,13 @@ pub struct Niri {
     /// Used for limiting the notify to once per iteration, so that it's not spammed with high
     /// resolution mice.
     pub notified_activity_this_iteration: bool,
+    /// Whether `pointer_contents` was already updated by pointer motion in this event-loop
+    /// iteration, avoiding a duplicate `contents_under()` hit-test inside `State::refresh()`.
+    pub pointer_contents_updated_this_iteration: bool,
+    /// Whether the active XKB keyboard layout index may have changed since the last IPC refresh.
+    pub keyboard_layout_dirty: bool,
+    /// Whether any mapped window currently has `is_window_cast_target = true`.
+    pub any_window_cast_target: bool,
     pub pointer_inside_hot_corner: bool,
     pub pointer_constraint_position_hint: Option<Point<f64, Logical>>,
     pub tablet_cursor_location: Option<Point<f64, Logical>>,
@@ -438,13 +445,13 @@ pub struct Niri {
     pub overview_scroll_swipe_gesture: ScrollSwipeGesture,
     pub vertical_wheel_tracker: ScrollTracker,
     pub horizontal_wheel_tracker: ScrollTracker,
-    pub mods_with_mouse_binds: HashSet<Modifiers>,
-    pub mods_with_horizontal_wheel_binds: HashSet<Modifiers>,
-    pub mods_with_vertical_wheel_binds: HashSet<Modifiers>,
-    pub mods_with_tablet_stylus_binds: HashSet<Modifiers>,
+    pub mods_with_mouse_binds: ModifiersSet,
+    pub mods_with_horizontal_wheel_binds: ModifiersSet,
+    pub mods_with_vertical_wheel_binds: ModifiersSet,
+    pub mods_with_tablet_stylus_binds: ModifiersSet,
     pub vertical_finger_scroll_tracker: ScrollTracker,
     pub horizontal_finger_scroll_tracker: ScrollTracker,
-    pub mods_with_finger_scroll_binds: HashSet<Modifiers>,
+    pub mods_with_finger_scroll_binds: ModifiersSet,
 
     pub lock_state: LockState,
 
@@ -558,8 +565,14 @@ pub struct OutputState {
     pub lock_surface: Option<LockSurface>,
     pub lock_color_buffer: SolidColorBuffer,
     screen_transition: Option<ScreenTransition>,
-    /// Damage tracker used for the debug damage visualization.
-    pub debug_damage_tracker: OutputDamageTracker,
+    /// Damage tracker used for the debug damage visualization (allocated lazily when enabled).
+    pub debug_damage_tracker: Option<OutputDamageTracker>,
+    /// Cached resolved hot-corners configuration for this output (avoids per-motion config lookup).
+    pub hot_corners: niri_config::gestures::HotCorners,
+    /// Cached `vrr_on_demand` config flag for this output (avoids per-frame config scan).
+    pub vrr_on_demand: bool,
+    /// Last render element count to pre-allocate `render_to_vec` without reallocations.
+    pub last_render_elem_count: Cell<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -861,6 +874,7 @@ impl State {
         self.niri.clock.clear();
         self.niri.pointer_inactivity_timer_got_reset = false;
         self.niri.notified_activity_this_iteration = false;
+        self.niri.pointer_contents_updated_this_iteration = false;
     }
 
     // We monitor both libinput and logind: libinput is always there (including without DBus), but
@@ -898,7 +912,9 @@ impl State {
         self.niri.refresh_pointer_outputs();
         self.niri.global_space.refresh();
         self.niri.refresh_idle_inhibit();
-        self.refresh_pointer_contents();
+        if !self.niri.pointer_contents_updated_this_iteration {
+            self.refresh_pointer_contents();
+        }
         foreign_toplevel::refresh(self);
         ext_workspace::refresh(self);
         self.refresh_image_copy_capture();
@@ -1271,9 +1287,7 @@ impl State {
 
         // Pointer motion from a surface to nothing triggers a cursor change to default, which
         // means we may need to redraw.
-
-        // FIXME: granular
-        self.niri.queue_redraw_all();
+        self.niri.queue_redraw_outputs_overlapping_pointer();
     }
 
     pub fn update_pointer_contents(&mut self) -> bool {
@@ -1577,6 +1591,7 @@ impl State {
                     keyboard.with_xkb_state(self, |mut context| {
                         context.set_layout(new_layout);
                     });
+                    self.niri.keyboard_layout_dirty = true;
                 }
             }
 
@@ -1598,6 +1613,7 @@ impl State {
             .context("failed to set keymap")?;
         self.niri.virtual_keyboard_keymap = None;
         self.niri.configured_keymap = None;
+        self.niri.keyboard_layout_dirty = true;
         self.restore_keyboard_state(restore);
 
         Ok(())
@@ -1621,6 +1637,7 @@ impl State {
         }
         self.niri.virtual_keyboard_keymap = None;
         self.niri.configured_keymap = None;
+        self.niri.keyboard_layout_dirty = true;
         self.restore_keyboard_state(restore);
     }
 
@@ -1691,6 +1708,7 @@ impl State {
                     context.set_layout(layout);
                 }
             });
+            self.niri.keyboard_layout_dirty = true;
         }
     }
 
@@ -1798,7 +1816,6 @@ impl State {
             self.niri
                 .cursor_manager
                 .reload(&config.cursor.xcursor_theme, config.cursor.xcursor_size);
-            self.niri.cursor_texture_cache.clear();
         }
 
         if config.debug.nested_show_host_cursor != old_config.debug.nested_show_host_cursor {
@@ -2045,7 +2062,12 @@ impl State {
                     let resolution = output.current_mode().unwrap().size;
                     guess_monitor_scale(size_mm, resolution)
                 });
-            let scale = closest_representable_scale(scale.clamp(0.1, 10.));
+            let scale = if scale.is_finite() {
+                closest_representable_scale(scale.clamp(0.1, 10.))
+            } else {
+                warn!("ignoring non-finite output scale {scale}, defaulting to 1.0");
+                1.0
+            };
 
             let mut transform = panel_orientation(output)
                 + config
@@ -2076,7 +2098,14 @@ impl State {
             backdrop_color[3] = 1.;
             let backdrop_color = Color32F::from(backdrop_color);
 
+            let hot_corners = config
+                .and_then(|c| c.hot_corners)
+                .unwrap_or(full_config.gestures.hot_corners);
+            let vrr_on_demand = config.is_some_and(|c| c.is_vrr_on_demand());
+
             if let Some(state) = self.niri.output_state.get_mut(output) {
+                state.hot_corners = hot_corners;
+                state.vrr_on_demand = vrr_on_demand;
                 if state.backdrop_buffer.color() != backdrop_color {
                     state.backdrop_buffer.set_color(backdrop_color);
                     recolored_outputs.push(output.clone());
@@ -2441,7 +2470,7 @@ impl State {
             let on_done = {
                 let to_screenshot = to_screenshot.clone();
                 move |path| {
-                    let msg = NiriToScreenshot::ScreenshotResult(Some(path));
+                    let msg = NiriToScreenshot::ScreenshotResult(path);
                     if let Err(err) = to_screenshot.send_blocking(msg) {
                         warn!("error sending path to screenshot: {err:?}");
                     }
@@ -2616,6 +2645,10 @@ fn reset_damage_tracker_if_changed(
     }
 }
 
+pub(crate) fn client_is_unrestricted(client: &Client) -> bool {
+    !client.get_data::<ClientState>().unwrap().restricted
+}
+
 impl Niri {
     pub fn new(
         config: Rc<RefCell<Config>>,
@@ -2644,10 +2677,6 @@ impl Niri {
         let layout = Layout::new(animation_clock.clone(), &config_);
 
         let (blocker_cleared_tx, blocker_cleared_rx) = mpsc::channel();
-
-        fn client_is_unrestricted(client: &Client) -> bool {
-            !client.get_data::<ClientState>().unwrap().restricted
-        }
 
         let compositor_state = CompositorState::new_v6::<State>(&display_handle);
         let xdg_shell_state = XdgShellState::new_with_capabilities::<State>(
@@ -2928,12 +2957,12 @@ impl Niri {
             layout,
             global_space: Space::default(),
             sorted_outputs: Vec::default(),
-            output_state: HashMap::new(),
-            unmapped_windows: HashMap::new(),
+            output_state: FxHashMap::default(),
+            unmapped_windows: FxHashMap::default(),
             unmapped_layer_surfaces: HashSet::new(),
-            mapped_layer_surfaces: HashMap::new(),
-            root_surface: HashMap::new(),
-            dmabuf_pre_commit_hook: HashMap::new(),
+            mapped_layer_surfaces: FxHashMap::default(),
+            root_surface: FxHashMap::default(),
+            dmabuf_pre_commit_hook: FxHashMap::default(),
             blocker_cleared_tx,
             blocker_cleared_rx,
             monitors_active: true,
@@ -3010,7 +3039,6 @@ impl Niri {
             virtual_keyboard_keymap: None,
             configured_keymap: None,
             cursor_manager,
-            cursor_texture_cache: Default::default(),
             cursor_shape_manager_state,
             dnd_icon: None,
             outputs_overlapping_pointer: Vec::new(),
@@ -3019,6 +3047,9 @@ impl Niri {
             pointer_inactivity_timer: None,
             pointer_inactivity_timer_got_reset: false,
             notified_activity_this_iteration: false,
+            pointer_contents_updated_this_iteration: false,
+            keyboard_layout_dirty: true,
+            any_window_cast_target: false,
             pointer_inside_hot_corner: false,
             pointer_constraint_position_hint: None,
             tablet_cursor_location: None,
@@ -3285,6 +3316,11 @@ impl Niri {
             transform = Transform::Flipped180;
         }
 
+        let hot_corners = c
+            .and_then(|c| c.hot_corners)
+            .unwrap_or(config.gestures.hot_corners);
+        let vrr_on_demand = c.is_some_and(|c| c.is_vrr_on_demand());
+
         let mut layout_config = c.and_then(|c| c.layout.clone());
         // Support the deprecated non-layout background-color key.
         if let Some(layout) = &mut layout_config {
@@ -3327,7 +3363,12 @@ impl Niri {
             lock_surface: None,
             lock_color_buffer: SolidColorBuffer::new(size, CLEAR_COLOR_LOCKED),
             screen_transition: None,
-            debug_damage_tracker: OutputDamageTracker::from_output(&output),
+            debug_damage_tracker: self
+                .debug_draw_damage
+                .then(|| OutputDamageTracker::from_output(&output)),
+            hot_corners,
+            vrr_on_demand,
+            last_render_elem_count: Cell::new(64),
         };
         let rv = self.output_state.insert(output.clone(), state);
         assert!(rv.is_none(), "output was already tracked");
@@ -3422,6 +3463,13 @@ impl Niri {
         if self.window_mru_ui.output() == Some(output) {
             self.cancel_mru();
         }
+
+        let active_scales: Vec<i32> = self
+            .global_space
+            .outputs()
+            .map(|o| o.current_scale().integer_scale())
+            .collect();
+        self.cursor_manager.retain_scales(&active_scales);
     }
 
     pub fn output_resized(&mut self, output: &Output) {
@@ -3514,13 +3562,11 @@ impl Niri {
     }
 
     fn is_inside_hot_corner(&self, output: &Output, pos: Point<f64, Logical>) -> bool {
-        let config = self.config.borrow();
-        let hot_corners = output
-            .user_data()
-            .get::<OutputName>()
-            .and_then(|name| config.outputs.find(name))
-            .and_then(|c| c.hot_corners)
-            .unwrap_or(config.gestures.hot_corners);
+        let hot_corners = self
+            .output_state
+            .get(output)
+            .map(|s| s.hot_corners)
+            .unwrap_or_default();
 
         if hot_corners.off {
             return false;
@@ -4255,21 +4301,16 @@ impl Niri {
                     &mut |elem| push(elem.into()),
                 );
             }
-            RenderCursor::Named {
-                icon,
-                scale,
-                cursor,
-            } => {
-                let (idx, frame) = cursor.frame(self.start_time.elapsed().as_millis() as u32);
-                let hotspot = XCursor::hotspot(frame).to_logical(scale);
+            RenderCursor::Named { scale, cursor } => {
+                let frame = cursor.frame(self.start_time.elapsed().as_millis() as u32);
+                let hotspot = frame.hotspot.to_logical(scale);
                 let pointer_pos =
                     (pointer_pos - hotspot.to_f64()).to_physical_precise_round(output_scale);
 
-                let texture = self.cursor_texture_cache.get(icon, scale, &cursor, idx);
                 match MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     pointer_pos,
-                    &texture,
+                    &frame.buffer,
                     None,
                     None,
                     None,
@@ -4521,7 +4562,7 @@ impl Niri {
                         // For simplicity, we always use frame 0 for this computation. Let's hope
                         // the hotspot doesn't change between frames.
                         let frame = &cursor.frames()[0];
-                        let hotspot = XCursor::hotspot(frame).to_logical(cursor_scale);
+                        let hotspot = frame.hotspot.to_logical(cursor_scale);
 
                         // Rounding matching render_pointer().
                         let pos = (pointer_pos - geo.loc - hotspot.to_f64())
@@ -4669,6 +4710,10 @@ impl Niri {
 
                 let layer_map = layer_map_for_output(out);
                 for surface in layer_map.layers() {
+                    // Layer::Background was already updated by `update_xray_render_elements`.
+                    if surface.layer() == Layer::Background {
+                        continue;
+                    }
                     let Some(mapped) = self.mapped_layer_surfaces.get_mut(surface) else {
                         continue;
                     };
@@ -4684,43 +4729,70 @@ impl Niri {
 
     // Updates only those render elements that go in the xray buffer.
     pub fn update_xray_render_elements(&mut self, output: Option<&Output>) {
-        for (out, state) in self.output_state.iter_mut() {
-            if output.is_none_or(|output| out == output) {
-                let scale = Scale::from(out.current_scale().fractional_scale());
-                let mode = out.current_mode().unwrap();
-                let transform = out.current_transform();
-                let size = transform.transform_size(mode.size);
+        let blur_options = BlurOptions::from(self.config.borrow().blur);
+        let update_one = |out: &Output,
+                          state: &mut OutputState,
+                          layout: &Layout<Mapped>,
+                          mapped_layer_surfaces: &mut FxHashMap<LayerSurface, MappedLayer>| {
+            let scale = Scale::from(out.current_scale().fractional_scale());
+            let mode = out.current_mode().unwrap();
+            let transform = out.current_transform();
+            let size = transform.transform_size(mode.size);
 
-                state.xray.workspaces.clear();
-                let mon = self.layout.monitor_for_output(out).unwrap();
-                for (ws, geo) in mon.workspaces_with_render_geo() {
-                    let bg_color = ws.render_background().color();
-                    state.xray.workspaces.push((geo, bg_color));
+            state.xray.workspaces.clear();
+            let mon = layout.monitor_for_output(out).unwrap();
+            for (ws, geo) in mon.workspaces_with_render_geo() {
+                let bg_color = ws.render_background().color();
+                state.xray.workspaces.push((geo, bg_color));
+            }
+            state.xray.backdrop_color = state.backdrop_buffer.color();
+            for buf in &state.xray.background {
+                let mut buffer = buf.borrow_mut();
+                buffer.update_size(size, scale);
+                buffer.update_blur_options(blur_options);
+            }
+            for buf in &state.xray.backdrop {
+                let mut buffer = buf.borrow_mut();
+                buffer.update_size(size, scale);
+                buffer.update_blur_options(blur_options);
+            }
+
+            let mut has_blocked_out = false;
+            let mut has_background = false;
+            let mut has_backdrop = false;
+            let layer_map = layer_map_for_output(out);
+            for surface in layer_map.layers_on(Layer::Background) {
+                let Some(mapped) = mapped_layer_surfaces.get_mut(surface) else {
+                    continue;
+                };
+                let Some(geo) = layer_map.layer_geometry(surface) else {
+                    continue;
+                };
+
+                let rules = mapped.rules();
+                if rules.block_out_from.is_some() {
+                    has_blocked_out = true;
                 }
-                state.xray.backdrop_color = state.backdrop_buffer.color();
-                let blur_options = BlurOptions::from(self.config.borrow().blur);
-                for buf in &state.xray.background {
-                    let mut buffer = buf.borrow_mut();
-                    buffer.update_size(size, scale);
-                    buffer.update_blur_options(blur_options);
-                }
-                for buf in &state.xray.backdrop {
-                    let mut buffer = buf.borrow_mut();
-                    buffer.update_size(size, scale);
-                    buffer.update_blur_options(blur_options);
+                if rules.place_within_backdrop {
+                    has_backdrop = true;
+                } else {
+                    has_background = true;
                 }
 
-                let layer_map = layer_map_for_output(out);
-                for surface in layer_map.layers_on(Layer::Background) {
-                    let Some(mapped) = self.mapped_layer_surfaces.get_mut(surface) else {
-                        continue;
-                    };
-                    let Some(geo) = layer_map.layer_geometry(surface) else {
-                        continue;
-                    };
+                mapped.update_render_elements(geo.size.to_f64());
+            }
+            state.xray.has_blocked_out_layers = has_blocked_out;
+            state.xray.has_background_layers = has_background;
+            state.xray.has_backdrop_layers = has_backdrop;
+        };
 
-                    mapped.update_render_elements(geo.size.to_f64());
-                }
+        if let Some(out) = output {
+            if let Some(state) = self.output_state.get_mut(out) {
+                update_one(out, state, &self.layout, &mut self.mapped_layer_surfaces);
+            }
+        } else {
+            for (out, state) in self.output_state.iter_mut() {
+                update_one(out, state, &self.layout, &mut self.mapped_layer_surfaces);
             }
         }
     }
@@ -4739,11 +4811,86 @@ impl Niri {
         output: &Output,
         include_pointer: bool,
     ) -> Vec<OutputRenderElements<R>> {
-        let mut elements = Vec::new();
+        let cap = self
+            .output_state
+            .get(output)
+            .map(|s| s.last_render_elem_count.get())
+            .unwrap_or(64);
+        let mut elements = Vec::with_capacity(cap);
         self.render(ctx, output, include_pointer, &mut |elem| {
             elements.push(elem)
         });
+        if let Some(state) = self.output_state.get(output) {
+            state.last_render_elem_count.set(elements.len());
+        }
         elements
+    }
+
+    pub fn queue_redraw_for_pointer(
+        &mut self,
+        prev_pos: Point<f64, Logical>,
+        new_pos: Point<f64, Logical>,
+    ) {
+        // Generous margin around the cursor coordinates to cover any cursor hotspot/size and
+        // DnD icon overlapping an adjacent monitor edge.
+        const MARGIN: f64 = 256.0;
+        let prev_rect = Rectangle::new(
+            Point::from((prev_pos.x - MARGIN, prev_pos.y - MARGIN)),
+            Size::from((MARGIN * 2.0, MARGIN * 2.0)),
+        );
+        let new_rect = Rectangle::new(
+            Point::from((new_pos.x - MARGIN, new_pos.y - MARGIN)),
+            Size::from((MARGIN * 2.0, MARGIN * 2.0)),
+        );
+
+        let mut outputs_to_redraw: arrayvec::ArrayVec<Output, 8> = arrayvec::ArrayVec::new();
+        let mut overflowed = false;
+        for output in self.global_space.outputs() {
+            let Some(geo) = self.global_space.output_geometry(output) else {
+                continue;
+            };
+            let geo = geo.to_f64();
+            if (geo.overlaps(prev_rect)
+                || geo.overlaps(new_rect)
+                || self.outputs_overlapping_pointer.contains(output))
+                && outputs_to_redraw.try_push(output.clone()).is_err()
+            {
+                overflowed = true;
+                break;
+            }
+        }
+
+        if overflowed {
+            self.queue_redraw_all();
+            return;
+        }
+
+        for output in outputs_to_redraw {
+            self.queue_redraw(&output);
+        }
+    }
+
+    /// Queue a redraw only for outputs currently overlapping the pointer/DnD icon (falling back
+    /// to pointer position if `outputs_overlapping_pointer` is empty).
+    pub fn queue_redraw_outputs_overlapping_pointer(&mut self) {
+        if !self.outputs_overlapping_pointer.is_empty() {
+            let mut outputs_to_redraw: arrayvec::ArrayVec<Output, 8> = arrayvec::ArrayVec::new();
+            for output in &self.outputs_overlapping_pointer {
+                if outputs_to_redraw.try_push(output.clone()).is_err() {
+                    self.queue_redraw_all();
+                    return;
+                }
+            }
+            for output in outputs_to_redraw {
+                self.queue_redraw(&output);
+            }
+            return;
+        }
+
+        let pos = self
+            .tablet_cursor_location
+            .unwrap_or_else(|| self.seat.get_pointer().unwrap().current_location());
+        self.queue_redraw_for_pointer(pos, pos);
     }
 
     pub fn render<R: NiriRenderer>(
@@ -5081,52 +5228,49 @@ impl Niri {
 
         let state = self.output_state.get(output).unwrap();
         let xray = &state.xray;
-        let layer_map = layer_map_for_output(output);
+        let target_idx = xray.target_index(ctx.target);
 
-        // FIXME: it would be cool to call this code on-demand. It's even relatively simple to do:
-        // move this function to after the render_inner() call, check if
-        // Rc::strong_count(&xray.background) > 1, and only then construct the elements. This way,
-        // only if something referenced the xray buffer will the elements get constructed.
-        //
-        // Unfortunately, currently this runs into an important limitation: offscreens are rendered
-        // immediately deep inside render_inner(), and when they are, they already need the xray
-        // elements filled.
-        //
-        // Perhaps in the future when offscreen rendering becomes on-demand, this optimization will
-        // be possible.
-
-        let mut buffer = xray.background[ctx.target as usize].borrow_mut();
-        {
-            let elements = buffer.elements();
-            elements.clear();
-            self.render_layer_normal(
-                ctx.r(),
-                None,
-                &layer_map,
-                Layer::Background,
-                XrayPos::default(),
-                false,
-                &mut |elem| elements.push(elem.into()),
-            );
-            // Avoid unused capacity remaining forever.
-            elements.shrink_to_fit();
+        if !xray.has_background_layers && !xray.has_backdrop_layers {
+            // Ensure empty state is recorded without scanning layer maps.
+            xray.background[target_idx].borrow_mut().elements().clear();
+            xray.backdrop[target_idx].borrow_mut().elements().clear();
+            return;
         }
 
-        let mut buffer = xray.backdrop[ctx.target as usize].borrow_mut();
+        let layer_map = layer_map_for_output(output);
+
+        let mut buffer = xray.background[target_idx].borrow_mut();
         {
             let elements = buffer.elements();
             elements.clear();
-            self.render_layer_normal(
-                ctx.r(),
-                None,
-                &layer_map,
-                Layer::Background,
-                XrayPos::default(),
-                true,
-                &mut |elem| elements.push(elem.into()),
-            );
-            // Avoid unused capacity remaining forever.
-            elements.shrink_to_fit();
+            if xray.has_background_layers {
+                self.render_layer_normal(
+                    ctx.r(),
+                    None,
+                    &layer_map,
+                    Layer::Background,
+                    XrayPos::default(),
+                    false,
+                    &mut |elem| elements.push(elem.into()),
+                );
+            }
+        }
+
+        let mut buffer = xray.backdrop[target_idx].borrow_mut();
+        {
+            let elements = buffer.elements();
+            elements.clear();
+            if xray.has_backdrop_layers {
+                self.render_layer_normal(
+                    ctx.r(),
+                    None,
+                    &layer_map,
+                    Layer::Background,
+                    XrayPos::default(),
+                    true,
+                    &mut |elem| elements.push(elem.into()),
+                );
+            }
         }
     }
 
@@ -5135,12 +5279,12 @@ impl Niri {
         let xray = &state.xray;
 
         // Clear the xray elements for all render targets after all rendering that could use them
-        // did so.
+        // did so, and tick idle eviction to free unused VRAM.
         for buf in &xray.background {
-            buf.borrow_mut().elements().clear();
+            buf.borrow_mut().clear_elements_and_tick();
         }
         for buf in &xray.backdrop {
-            buf.borrow_mut().elements().clear();
+            buf.borrow_mut().clear_elements_and_tick();
         }
     }
 
@@ -5356,24 +5500,45 @@ impl Niri {
         // However, this should probably be restricted to sending frame callbacks to more surfaces,
         // to err on the safe side.
         self.send_frame_callbacks(output, monitors_active);
-        backend.with_primary_renderer(|renderer| {
-            #[cfg(feature = "xdp-gnome-screencast")]
-            {
-                // Render and send to PipeWire screencast streams.
-                self.render_for_screen_cast(renderer, output, target_presentation_time);
 
-                // FIXME: when a window is hidden, it should probably still receive frame callbacks
-                // and get rendered for screen cast. This is currently
-                // unimplemented, but happens to work by chance, since output
-                // redrawing is more eager than it should be.
-                self.render_windows_for_screen_cast(renderer, output, target_presentation_time);
-            }
+        #[cfg(feature = "xdp-gnome-screencast")]
+        let has_casts = !self.casting.casts.is_empty();
+        #[cfg(not(feature = "xdp-gnome-screencast"))]
+        let has_casts = false;
 
-            self.render_for_screencopy_with_damage(renderer, output);
-            self.render_for_image_copy_capture(renderer, output, target_presentation_time);
-            self.render_windows_for_image_copy_capture(renderer, output, target_presentation_time);
-            self.render_for_image_copy_cursor_capture(renderer, output, target_presentation_time);
-        });
+        let has_captures = has_casts
+            || !self.image_copy_sessions.is_empty()
+            || !self.image_copy_cursor_sessions.is_empty()
+            || self.screencopy_state.queues().any(|q| !q.is_empty());
+
+        if has_captures {
+            backend.with_primary_renderer(|renderer| {
+                #[cfg(feature = "xdp-gnome-screencast")]
+                if has_casts {
+                    // Render and send to PipeWire screencast streams.
+                    self.render_for_screen_cast(renderer, output, target_presentation_time);
+
+                    // FIXME: when a window is hidden, it should probably still receive frame callbacks
+                    // and get rendered for screen cast. This is currently
+                    // unimplemented, but happens to work by chance, since output
+                    // redrawing is more eager than it should be.
+                    self.render_windows_for_screen_cast(renderer, output, target_presentation_time);
+                }
+
+                self.render_for_screencopy_with_damage(renderer, output);
+                self.render_for_image_copy_capture(renderer, output, target_presentation_time);
+                self.render_windows_for_image_copy_capture(
+                    renderer,
+                    output,
+                    target_presentation_time,
+                );
+                self.render_for_image_copy_cursor_capture(
+                    renderer,
+                    output,
+                    target_presentation_time,
+                );
+            });
+        }
     }
 
     fn queue_estimated_vblank_timer(&mut self, output: Output, target_presentation_time: Duration) {
@@ -5462,13 +5627,10 @@ impl Niri {
     pub fn refresh_on_demand_vrr(&mut self, backend: &mut Backend, output: &Output) {
         let _span = tracy_client::span!("Niri::refresh_on_demand_vrr");
 
-        let name = output.user_data().get::<OutputName>().unwrap();
         let on_demand = self
-            .config
-            .borrow()
-            .outputs
-            .find(name)
-            .is_some_and(|output| output.is_vrr_on_demand());
+            .output_state
+            .get(output)
+            .is_some_and(|s| s.vrr_on_demand);
         if !on_demand {
             return;
         }
@@ -5923,9 +6085,9 @@ impl Niri {
     pub fn send_throttle_frame_callbacks(&mut self) -> f64 {
         let _span = tracy_client::span!("Niri::send_throttle_frame_callbacks");
 
-        // Make up a bogus output; we don't care about it here anyway, just the throttling timer.
-        let output = LazyCell::new(|| {
-            Output::new(
+        // Make up a bogus output once; we don't care about it here anyway, just the throttling timer.
+        thread_local! {
+            static THROTTLE_OUTPUT: Output = Output::new(
                 String::new(),
                 PhysicalProperties {
                     size: Size::from((0, 0)),
@@ -5934,8 +6096,8 @@ impl Niri {
                     model: String::new(),
                     serial_number: String::new(),
                 },
-            )
-        });
+            );
+        }
 
         let frame_callback_time = get_monotonic_time();
 
@@ -5945,24 +6107,26 @@ impl Niri {
         // getting throttled up to 2× slower, but that's not a big deal.
         let mut throttle_fps = 0.;
 
-        self.layout.with_windows_mut(|mapped, _| {
-            // Don't check if the window is actually invisible for simplicity, also so that the
-            // window doesn't drop to 1 FPS every time it's made visible and then invisible again,
-            // due to waiting for the slowed-down throttle timer.
-            let fps = mapped.rules().offscreen_fps;
-            if fps > 0. {
-                throttle_fps = f64::max(throttle_fps, fps);
+        THROTTLE_OUTPUT.with(|output| {
+            self.layout.with_windows_mut(|mapped, _| {
+                // Don't check if the window is actually invisible for simplicity, also so that the
+                // window doesn't drop to 1 FPS every time it's made visible and then invisible again,
+                // due to waiting for the slowed-down throttle timer.
+                let fps = mapped.rules().offscreen_fps;
+                if fps > 0. {
+                    throttle_fps = f64::max(throttle_fps, fps);
 
-                let secs = 1. / f64::max(fps, 0.001);
-                // Subtract 1 ms to reduce the chance of timer aliasing.
-                let secs = secs - 0.001;
-                mapped.send_frame(
-                    &output,
-                    frame_callback_time,
-                    Some(Duration::from_secs_f64(secs)),
-                    |_, _| None,
-                );
-            }
+                    let secs = 1. / f64::max(fps, 0.001);
+                    // Subtract 1 ms to reduce the chance of timer aliasing.
+                    let secs = secs - 0.001;
+                    mapped.send_frame(
+                        output,
+                        frame_callback_time,
+                        Some(Duration::from_secs_f64(secs)),
+                        |_, _| None,
+                    );
+                }
+            });
         });
 
         throttle_fps
@@ -6133,15 +6297,16 @@ impl Niri {
                         // Convert from Physical coordinates back to Buffer coordinates.
                         let transform = output.current_transform();
                         let physical_size = transform.transform_size(screencopy.buffer_size());
-                        let damages = damages.iter().map(|dmg| {
-                            dmg.to_logical(1).to_buffer(
-                                1,
-                                transform.invert(),
-                                &physical_size.to_logical(1),
-                            )
-                        });
-
-                        screencopy.damage(damages);
+                        let damages: Vec<_> = damages
+                            .iter()
+                            .map(|dmg| {
+                                dmg.to_logical(1).to_buffer(
+                                    1,
+                                    transform.invert(),
+                                    &physical_size.to_logical(1),
+                                )
+                            })
+                            .collect();
 
                         let render_result =
                             screencopy
@@ -6149,7 +6314,9 @@ impl Niri {
                                 .render(renderer, damage_tracker, &elements, states);
                         match render_result {
                             Ok(sync) => {
-                                queue.pop().submit_after_sync(false, sync, &self.event_loop);
+                                queue
+                                    .pop()
+                                    .submit_after_sync(false, damages, sync, &self.event_loop);
                             }
                             Err(err) => {
                                 // Recreate damage tracker to report full damage next check.
@@ -6207,7 +6374,9 @@ impl Niri {
         let res = screencopy
             .buffer()
             .render(renderer, damage_tracker, &elements, states);
-        let res = res.map(|sync| screencopy.submit_after_sync(false, sync, &self.event_loop));
+        let res = res.map(|sync| {
+            screencopy.submit_after_sync(false, Vec::new(), sync, &self.event_loop)
+        });
 
         if res.is_err() {
             // Recreate damage tracker to report full damage next check.
@@ -6718,29 +6887,44 @@ impl Niri {
     }
 
     pub fn refresh_mapped_cast_window_rules(&mut self) {
+        #[cfg(feature = "xdp-gnome-screencast")]
+        let has_pw_casts = !self.casting.casts.is_empty();
+        #[cfg(not(feature = "xdp-gnome-screencast"))]
+        let has_pw_casts = false;
+
+        let has_any_cast = has_pw_casts || self.image_copy_sessions.iter().any(|s| s.is_cast());
+        if !has_any_cast && !self.any_window_cast_target {
+            return;
+        }
+
+        let mut any_target = false;
         // O(N^2) but should be fine since there aren't many casts usually.
         self.layout.with_windows_mut(|mapped, _| {
             let id = mapped.id();
 
             let mut value = false;
-            // Same as for IPC, one-shot screenshots aren't casts.
-            for session in self.image_copy_sessions.iter().filter(|s| s.is_cast()) {
-                let source = session.session.source();
-                if image_copy_capture_impl::source_mapped_id(&source) == Some(id) {
-                    value = true;
-                    break;
+            if has_any_cast {
+                // Same as for IPC, one-shot screenshots aren't casts.
+                for session in self.image_copy_sessions.iter().filter(|s| s.is_cast()) {
+                    let source = session.session.source();
+                    if image_copy_capture_impl::source_mapped_id(&source) == Some(id) {
+                        value = true;
+                        break;
+                    }
+                }
+
+                #[cfg(feature = "xdp-gnome-screencast")]
+                if !value {
+                    let id = CastTarget::Window { id: id.get() };
+                    // Find regardless of cast.is_active.
+                    value = self.casting.casts.iter().any(|cast| cast.target == id);
                 }
             }
 
-            #[cfg(feature = "xdp-gnome-screencast")]
-            if !value {
-                let id = CastTarget::Window { id: id.get() };
-                // Find regardless of cast.is_active.
-                value = self.casting.casts.iter().any(|cast| cast.target == id);
-            }
-
+            any_target |= value;
             mapped.set_is_window_cast_target(value);
         });
+        self.any_window_cast_target = any_target;
     }
 
     #[cfg(not(feature = "xdp-gnome-screencast"))]
@@ -6752,13 +6936,72 @@ impl Niri {
     pub fn debug_toggle_damage(&mut self) {
         self.debug_draw_damage = !self.debug_draw_damage;
 
-        if self.debug_draw_damage {
-            for (output, state) in &mut self.output_state {
-                state.debug_damage_tracker = OutputDamageTracker::from_output(output);
-            }
+        for (output, state) in &mut self.output_state {
+            state.debug_damage_tracker = self
+                .debug_draw_damage
+                .then(|| OutputDamageTracker::from_output(output));
         }
 
         self.queue_redraw_all();
+    }
+
+    /// Returns `(has_screencast_only_blockout, has_screen_capture_blockout)` across windows and
+    /// layer surfaces so `capture_screenshots` and `do_screen_transition` can skip duplicate
+    /// full-screen GPU renders when targets produce identical frames.
+    fn blockout_target_flags(&self, output: &Output) -> (bool, bool) {
+        if self
+            .output_state
+            .get(output)
+            .is_some_and(|s| s.screen_transition.is_some())
+        {
+            return (true, true);
+        }
+
+        let mut has_screencast = false;
+        let mut has_screen_capture = false;
+        let record = |target: Option<BlockOutTarget>, sc: &mut bool, cap: &mut bool| {
+            match target {
+                Some(BlockOutTarget::Screencast) => *sc = true,
+                Some(BlockOutTarget::ScreenCapture) => *cap = true,
+                None => (),
+            }
+            *sc && *cap
+        };
+
+        for layer in self.mapped_layer_surfaces.values() {
+            if record(
+                layer.rules().block_out_from.map(|r| r.target),
+                &mut has_screencast,
+                &mut has_screen_capture,
+            ) {
+                return (true, true);
+            }
+        }
+
+        let check_all = self.window_mru_ui.is_open();
+        if check_all {
+            for (_, mapped) in self.layout.windows() {
+                if record(
+                    mapped.rules().block_out_from.map(|r| r.target),
+                    &mut has_screencast,
+                    &mut has_screen_capture,
+                ) {
+                    return (true, true);
+                }
+            }
+        } else {
+            for mapped in self.layout.windows_for_output(output) {
+                if record(
+                    mapped.rules().block_out_from.map(|r| r.target),
+                    &mut has_screencast,
+                    &mut has_screen_capture,
+                ) {
+                    return (true, true);
+                }
+            }
+        }
+
+        (has_screencast, has_screen_capture)
     }
 
     pub fn capture_screenshots<'a>(
@@ -6769,14 +7012,34 @@ impl Niri {
             let size = output.current_mode().unwrap().size;
             let transform = output.current_transform();
             let size = transform.transform_size(size);
-
             let scale = Scale::from(output.current_scale().fractional_scale());
-            let targets = [
-                RenderTarget::Output,
-                RenderTarget::Screencast,
-                RenderTarget::ScreenCapture,
-            ];
-            let screenshot = targets.map(|target| {
+
+            // Render pointer texture once (it does not depend on RenderTarget).
+            let mut pointer = Vec::new();
+            // We check the pointer visibility for Disabled (and not .is_visible()) in order to
+            // show the pointer even when it's hidden through cursor {} options. The user can
+            // then toggle it in the screenshot UI as needed.
+            if self.pointer_visibility != PointerVisibility::Disabled {
+                self.render_pointer(renderer, &output, &mut |elem| pointer.push(elem));
+            }
+            let res_pointer = if pointer.is_empty() {
+                None
+            } else {
+                let res = render_to_encompassing_texture(
+                    renderer,
+                    scale,
+                    Transform::Normal,
+                    Fourcc::Abgr8888,
+                    &pointer,
+                );
+                if let Err(err) = &res {
+                    warn!("error rendering pointer for {}: {err:?}", output.name());
+                }
+                res.ok().map(|(texture, _, geo)| (texture, geo))
+            };
+
+            let (has_screencast, has_screen_capture) = self.blockout_target_flags(&output);
+            let mut render_target = |target: RenderTarget| {
                 let ctx = RenderCtx {
                     renderer,
                     target,
@@ -6796,48 +7059,26 @@ impl Niri {
                 if let Err(err) = &res {
                     warn!("error rendering output {}: {err:?}", output.name());
                 }
-                let res_output = res.ok();
+                res.ok().map(|(tex, _)| tex)
+            };
 
-                let mut pointer = Vec::new();
+            let tex_output = render_target(RenderTarget::Output)?;
+            let tex_screencast = if has_screencast || has_screen_capture {
+                render_target(RenderTarget::Screencast)?
+            } else {
+                tex_output.clone()
+            };
+            let tex_screen_capture = if has_screen_capture && !has_screencast {
+                tex_screencast.clone()
+            } else if !has_screen_capture {
+                tex_output.clone()
+            } else {
+                render_target(RenderTarget::ScreenCapture)?
+            };
 
-                // We check the pointer visibility for Disabled (and not .is_visible()) in order to
-                // show the pointer even when it's hidden through cursor {} options. The user can
-                // then toggle it in the screenshot UI as needed.
-                if self.pointer_visibility != PointerVisibility::Disabled {
-                    self.render_pointer(renderer, &output, &mut |elem| pointer.push(elem));
-                }
-
-                let res_pointer = if pointer.is_empty() {
-                    None
-                } else {
-                    let res = render_to_encompassing_texture(
-                        renderer,
-                        scale,
-                        Transform::Normal,
-                        Fourcc::Abgr8888,
-                        &pointer,
-                    );
-                    if let Err(err) = &res {
-                        warn!("error rendering pointer for {}: {err:?}", output.name());
-                    }
-                    res.ok()
-                };
-
-                res_output.map(|(texture, _)| {
-                    OutputScreenshot::from_textures(
-                        renderer,
-                        scale,
-                        texture,
-                        res_pointer.map(|(texture, _, geo)| (texture, geo)),
-                    )
-                })
+            let screenshot = [tex_output, tex_screencast, tex_screen_capture].map(|texture| {
+                OutputScreenshot::from_textures(renderer, scale, texture, res_pointer.clone())
             });
-
-            if screenshot.iter().any(|res| res.is_none()) {
-                return None;
-            }
-
-            let screenshot = screenshot.map(|res| res.unwrap());
             Some((output, screenshot))
         })
     }
@@ -7012,6 +7253,8 @@ impl Niri {
                 warn!("error encoding screenshot image: {err:?}");
                 return;
             }
+            // Free the raw RGBA buffer immediately before disk I/O and D-Bus notification.
+            drop(pixels);
 
             let buf: Arc<[u8]> = Arc::from(buf.into_boxed_slice());
             let _ = tx.send(buf.clone());
@@ -7034,7 +7277,19 @@ impl Niri {
                     }
                 }
 
-                match std::fs::write(&path, buf) {
+                let write_res = (|| -> std::io::Result<()> {
+                    use std::io::Write as _;
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&path)?;
+                    file.write_all(&buf)
+                })();
+                match write_res {
                     Ok(()) => image_path = Some(path),
                     Err(err) => {
                         warn!("error saving screenshot image: {err:?}");
@@ -7065,7 +7320,7 @@ impl Niri {
         &mut self,
         renderer: &mut GlesRenderer,
         include_pointer: bool,
-        on_done: impl FnOnce(PathBuf) + Send + 'static,
+        on_done: impl FnOnce(Option<PathBuf>) + Send + 'static,
     ) -> anyhow::Result<()> {
         use smithay::backend::renderer::{Bind as _, ExportMem as _};
 
@@ -7155,21 +7410,40 @@ impl Niri {
             .context("error mapping texture")?;
         let pixels = copy.to_vec();
 
-        let path = make_screenshot_path(&self.config.borrow())
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| {
-                let mut path = env::temp_dir();
-                path.push("screenshot.png");
-                path
-            });
+        let (path, is_fallback) = match make_screenshot_path(&self.config.borrow()).ok().flatten() {
+            Some(path) => (path, false),
+            None => {
+                let mut dir = directories::BaseDirs::new()
+                    .and_then(|d| d.runtime_dir().map(PathBuf::from))
+                    .unwrap_or_else(env::temp_dir);
+                dir.push(format!(
+                    "niri-screenshot-{}-{:016x}.png",
+                    std::process::id(),
+                    fastrand::u64(..)
+                ));
+                (dir, true)
+            }
+        };
         debug!("saving screenshot to {path:?}");
 
         thread::spawn(move || {
-            let file = match std::fs::File::create(&path) {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW);
+            if is_fallback {
+                opts.create_new(true);
+            } else {
+                opts.create(true).truncate(true);
+            }
+
+            let file = match opts.open(&path) {
                 Ok(file) => file,
                 Err(err) => {
                     warn!("error creating file: {err:?}");
+                    on_done(None);
                     return;
                 }
             };
@@ -7177,10 +7451,11 @@ impl Niri {
             let w = std::io::BufWriter::new(file);
             if let Err(err) = write_png_rgba8(w, geo.size.w as u32, geo.size.h as u32, &pixels) {
                 warn!("error encoding screenshot image: {err:?}");
+                on_done(None);
                 return;
             }
 
-            on_done(path);
+            on_done(Some(path));
         });
 
         Ok(())
@@ -7655,12 +7930,8 @@ impl Niri {
                 let transform = output.current_transform();
 
                 let scale = Scale::from(output.current_scale().fractional_scale());
-                let targets = [
-                    RenderTarget::Output,
-                    RenderTarget::Screencast,
-                    RenderTarget::ScreenCapture,
-                ];
-                let textures = targets.map(|target| {
+                let (has_screencast, has_screen_capture) = self.blockout_target_flags(&output);
+                let mut render_target = |target: RenderTarget| {
                     let ctx = RenderCtx {
                         renderer,
                         target,
@@ -7677,20 +7948,27 @@ impl Niri {
                         Fourcc::Abgr8888,
                         elements,
                     );
-
                     if let Err(err) = &res {
                         warn!("error rendering output {}: {err:?}", output.name());
                     }
+                    res.ok().map(|(tex, _)| tex)
+                };
 
-                    res
-                });
+                let tex_output = render_target(RenderTarget::Output)?;
+                let tex_screencast = if has_screencast || has_screen_capture {
+                    render_target(RenderTarget::Screencast)?
+                } else {
+                    tex_output.clone()
+                };
+                let tex_screen_capture = if has_screen_capture && !has_screencast {
+                    tex_screencast.clone()
+                } else if !has_screen_capture {
+                    tex_output.clone()
+                } else {
+                    render_target(RenderTarget::ScreenCapture)?
+                };
 
-                if textures.iter().any(|res| res.is_err()) {
-                    return None;
-                }
-
-                let textures = textures.map(|res| {
-                    let texture = res.unwrap().0;
+                let textures = [tex_output, tex_screencast, tex_screen_capture].map(|texture| {
                     TextureBuffer::from_texture(
                         renderer,
                         texture,

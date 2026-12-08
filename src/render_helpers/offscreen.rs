@@ -103,9 +103,19 @@ impl OffscreenBuffer {
         }) = inner.as_mut()
         {
             let old_size = texture.size();
+            let old_area = i64::from(old_size.w) * i64::from(old_size.h);
+            let new_area = i64::from(src_size.w) * i64::from(src_size.h);
             if old_size.w < src_size.w || old_size.h < src_size.h {
                 size_string = format!(
                     "size increased from {} × {} to {} × {}",
+                    old_size.w, old_size.h, src_size.w, src_size.h
+                );
+                reason = &size_string;
+
+                *inner = None;
+            } else if old_area > new_area.saturating_mul(2) && old_area > 256 * 256 {
+                size_string = format!(
+                    "size shrunk significantly from {} × {} to {} × {}",
                     old_size.w, old_size.h, src_size.w, src_size.h
                 );
                 reason = &size_string;
@@ -269,7 +279,6 @@ impl Element for OffscreenRenderElement {
         scale: Scale<f64>,
         commit: Option<CommitCounter>,
     ) -> DamageSet<i32, Physical> {
-        let texture_size = self.texture.size().to_f64();
         let src = self.src();
 
         self.damage_since(commit)
@@ -278,7 +287,6 @@ impl Element for OffscreenRenderElement {
                 let mut region = region.to_f64().intersection(src)?;
 
                 region.loc -= src.loc;
-                region = region.upscale(texture_size / src.size);
 
                 let logical = region.to_logical(self.scale, Transform::Normal, &src.size);
                 Some(logical.to_physical_precise_up(scale))

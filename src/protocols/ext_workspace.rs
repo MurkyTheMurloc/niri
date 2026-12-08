@@ -11,7 +11,7 @@
 //! - Workspace name: name for named workspaces, index for unnamed.
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use arrayvec::ArrayVec;
@@ -36,6 +36,7 @@ use crate::protocols::EmptyData;
 use crate::window::Mapped;
 
 const VERSION: u32 = 1;
+const MAX_PENDING_ACTIONS: usize = 256;
 
 pub trait ExtWorkspaceHandler {
     fn ext_workspace_manager_state(&mut self) -> &mut ExtWorkspaceManagerState;
@@ -63,6 +64,7 @@ pub struct ExtWorkspaceManagerState {
     instances: HashMap<ExtWorkspaceManagerV1, Vec<Action>>,
     workspace_groups: HashMap<Output, ExtWorkspaceGroupData>,
     workspaces: HashMap<WorkspaceId, ExtWorkspaceData>,
+    seen_workspaces: HashSet<WorkspaceId>,
 }
 
 struct ExtWorkspaceGroupData {
@@ -95,18 +97,19 @@ pub fn refresh(state: &mut State) {
     let mut changed = false;
 
     // Remove workspaces that no longer exist (sending workspace_leave to workspace groups).
-    let mut seen_workspaces = HashMap::new();
-    for (mon, _, ws) in state.niri.layout.workspaces() {
-        let output = mon.map(|mon| mon.output());
-        seen_workspaces.insert(ws.id(), output);
+    protocol_state.seen_workspaces.clear();
+    for (_, _, ws) in state.niri.layout.workspaces() {
+        protocol_state.seen_workspaces.insert(ws.id());
     }
 
+    let seen_workspaces = &protocol_state.seen_workspaces;
+    let workspace_groups = &protocol_state.workspace_groups;
     protocol_state.workspaces.retain(|id, workspace| {
-        if seen_workspaces.contains_key(id) {
+        if seen_workspaces.contains(id) {
             return true;
         }
 
-        remove_workspace_instances(&protocol_state.workspace_groups, workspace);
+        remove_workspace_instances(workspace_groups, workspace);
         changed = true;
         false
     });
@@ -127,6 +130,12 @@ pub fn refresh(state: &mut State) {
                             group.workspace_leave(workspace);
                         }
                     }
+                }
+            }
+
+            if let Some(client) = group.client() {
+                for wl_output in output.client_outputs(&client) {
+                    group.output_leave(&wl_output);
                 }
             }
 
@@ -327,16 +336,11 @@ fn refresh_workspace(
                 }
             }
 
-            let mut output_changed = false;
-            if data.output.as_ref() != output {
-                send_workspace_enter_leave(&protocol_state.workspace_groups, data, false);
-                data.output = output.cloned();
-                output_changed = true;
-            }
-
             if recreate {
+                // Remove old handles from the old output's group before updating `data.output`.
                 remove_workspace_instances(&protocol_state.workspace_groups, data);
                 data.instances.clear();
+                data.output = output.cloned();
 
                 for manager in protocol_state.instances.keys() {
                     if let Some(client) = manager.client() {
@@ -346,6 +350,13 @@ fn refresh_workspace(
 
                 send_workspace_enter_leave(&protocol_state.workspace_groups, data, true);
                 return true;
+            }
+
+            let mut output_changed = false;
+            if data.output.as_ref() != output {
+                send_workspace_enter_leave(&protocol_state.workspace_groups, data, false);
+                data.output = output.cloned();
+                output_changed = true;
             }
 
             if output_changed {
@@ -411,18 +422,22 @@ impl ExtWorkspaceGroupData {
         client: &Client,
         manager: &ExtWorkspaceManagerV1,
         output: &Output,
-    ) -> &ExtWorkspaceGroupHandleV1
+    ) -> Option<&ExtWorkspaceGroupHandleV1>
     where
         D: Dispatch<ExtWorkspaceGroupHandleV1, WrappedManager>,
         D: 'static,
     {
-        let group = client
-            .create_resource::<ExtWorkspaceGroupHandleV1, _, D>(
-                handle,
-                manager.version(),
-                WrappedManager(manager.clone()),
-            )
-            .unwrap();
+        let group = match client.create_resource::<ExtWorkspaceGroupHandleV1, _, D>(
+            handle,
+            manager.version(),
+            WrappedManager(manager.clone()),
+        ) {
+            Ok(group) => group,
+            Err(err) => {
+                warn!("error creating ext_workspace_group_handle_v1: {err:?}");
+                return None;
+            }
+        };
         manager.workspace_group(&group);
 
         group.capabilities(ext_workspace_group_handle_v1::GroupCapabilities::empty());
@@ -432,7 +447,7 @@ impl ExtWorkspaceGroupData {
         }
 
         self.instances.push(group);
-        self.instances.last().unwrap()
+        self.instances.last()
     }
 }
 
@@ -442,18 +457,22 @@ impl ExtWorkspaceData {
         handle: &DisplayHandle,
         client: &Client,
         manager: &ExtWorkspaceManagerV1,
-    ) -> &ExtWorkspaceHandleV1
+    ) -> Option<&ExtWorkspaceHandleV1>
     where
         D: Dispatch<ExtWorkspaceHandleV1, WrappedManager>,
         D: 'static,
     {
-        let workspace = client
-            .create_resource::<ExtWorkspaceHandleV1, _, D>(
-                handle,
-                manager.version(),
-                WrappedManager(manager.clone()),
-            )
-            .unwrap();
+        let workspace = match client.create_resource::<ExtWorkspaceHandleV1, _, D>(
+            handle,
+            manager.version(),
+            WrappedManager(manager.clone()),
+        ) {
+            Ok(workspace) => workspace,
+            Err(err) => {
+                warn!("error creating ext_workspace_handle_v1: {err:?}");
+                return None;
+            }
+        };
         manager.workspace(&workspace);
 
         if let Some(id) = self.id.clone() {
@@ -474,7 +493,7 @@ impl ExtWorkspaceData {
         );
 
         self.instances.push(workspace);
-        self.instances.last().unwrap()
+        self.instances.last()
     }
 }
 
@@ -494,6 +513,7 @@ impl ExtWorkspaceManagerState {
             instances: HashMap::new(),
             workspace_groups: HashMap::new(),
             workspaces: HashMap::new(),
+            seen_workspaces: HashSet::new(),
         }
     }
 }
@@ -520,19 +540,23 @@ where
         let mut new_workspaces: HashMap<_, Vec<_>> = HashMap::new();
         for data in state.workspaces.values_mut() {
             let output = data.output.clone();
-            let workspace = data.add_instance::<State>(handle, client, &manager);
-
-            if let Some(output) = output {
-                new_workspaces.entry(output).or_default().push(workspace);
+            if let Some(workspace) = data.add_instance::<State>(handle, client, &manager) {
+                if let Some(output) = output {
+                    new_workspaces
+                        .entry(output)
+                        .or_default()
+                        .push(workspace.clone());
+                }
             }
         }
 
         // Create workspace groups for all outputs.
         for (output, group_data) in &mut state.workspace_groups {
-            let group = group_data.add_instance::<State>(handle, client, &manager, output);
-
-            for workspace in new_workspaces.get(output).into_iter().flatten() {
-                group.workspace_enter(workspace);
+            if let Some(group) = group_data.add_instance::<State>(handle, client, &manager, output)
+            {
+                for workspace in new_workspaces.get(output).into_iter().flatten() {
+                    group.workspace_enter(workspace);
+                }
             }
         }
 
@@ -561,7 +585,10 @@ where
         match request {
             ext_workspace_manager_v1::Request::Commit => {
                 let protocol_state = state.ext_workspace_manager_state();
-                let actions = protocol_state.instances.get_mut(resource).unwrap();
+                let Some(actions) = protocol_state.instances.get_mut(resource) else {
+                    // Manager was already stopped.
+                    return;
+                };
                 let mut actions = mem::take(actions);
 
                 actions.sort_by_key(Action::order);
@@ -578,10 +605,11 @@ where
                 }
             }
             ext_workspace_manager_v1::Request::Stop => {
-                resource.finished();
-
                 let state = state.ext_workspace_manager_state();
-                state.instances.retain(|x, _| x != resource);
+                if state.instances.remove(resource).is_none() {
+                    return;
+                }
+                resource.finished();
 
                 let manager = WrappedManager(resource.clone());
 
@@ -631,8 +659,11 @@ where
 
         match request {
             ext_workspace_handle_v1::Request::Activate => {
-                let actions = protocol_state.instances.get_mut(&self.0).unwrap();
-                actions.push(Action::Activate(workspace));
+                if let Some(actions) = protocol_state.instances.get_mut(&self.0) {
+                    if actions.len() < MAX_PENDING_ACTIONS {
+                        actions.push(Action::Activate(workspace));
+                    }
+                }
             }
             ext_workspace_handle_v1::Request::Deactivate => (),
             ext_workspace_handle_v1::Request::Assign { workspace_group } => {
@@ -642,8 +673,11 @@ where
                     .find(|(_, data)| data.instances.contains(&workspace_group))
                     .map(|(output, _)| output.clone())
                 {
-                    let actions = protocol_state.instances.get_mut(&self.0).unwrap();
-                    actions.push(Action::Assign(workspace, output.downgrade()));
+                    if let Some(actions) = protocol_state.instances.get_mut(&self.0) {
+                        if actions.len() < MAX_PENDING_ACTIONS {
+                            actions.push(Action::Assign(workspace, output.downgrade()));
+                        }
+                    }
                 }
             }
             ext_workspace_handle_v1::Request::Remove => (),

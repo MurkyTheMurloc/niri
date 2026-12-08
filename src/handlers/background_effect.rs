@@ -32,9 +32,7 @@ struct CachedBlurRegionInner {
 
 /// Gets the cached blur region for a surface, lazily recomputing if dirty.
 pub fn get_cached_blur_region(states: &SurfaceData) -> Option<Arc<Vec<Rectangle<i32, Logical>>>> {
-    let cache = states
-        .data_map
-        .get_or_insert_threadsafe(CachedBlurRegionUserData::default);
+    let cache = states.data_map.get::<CachedBlurRegionUserData>()?;
     let mut guard = cache.0.lock().unwrap();
 
     if guard.dirty {

@@ -401,7 +401,7 @@ fn notify_fd() -> anyhow::Result<Option<File>> {
         Err(err) => return Err(err.into()),
     };
 
-    let fd = if fd >= 0 {
+    let fd = if fd > 2 {
         unsafe { BorrowedFd::borrow_raw(fd) }
     } else {
         bail!("invalid NOTIFY_FD={fd}");

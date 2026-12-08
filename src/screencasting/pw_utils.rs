@@ -81,8 +81,10 @@ const BITMAP_META_OFFSET: usize = mem::size_of::<spa_meta_cursor>();
 const BITMAP_DATA_OFFSET: usize = mem::size_of::<spa_meta_bitmap>();
 
 pub struct PipeWire {
-    _context: ContextRc,
+    // Must be dropped before `core` and `_context`.
+    _core_listener: pipewire::core::Listener,
     pub core: CoreRc,
+    _context: ContextRc,
     pub token: RegistrationToken,
     event_loop: LoopHandle<'static, State>,
     to_niri: calloop::channel::Sender<PwToNiri>,
@@ -360,7 +362,7 @@ impl PipeWire {
         let core = context.connect_rc(None).context("error creating Core")?;
 
         let to_niri_ = to_niri.clone();
-        let listener = core
+        let core_listener = core
             .add_listener_local()
             .error(move |id, seq, res, message| {
                 warn!(id, seq, res, message, "pw error");
@@ -373,7 +375,6 @@ impl PipeWire {
                 }
             })
             .register();
-        mem::forget(listener);
 
         struct AsFdWrapper(MainLoopRc);
         impl AsFd for AsFdWrapper {
@@ -391,8 +392,9 @@ impl PipeWire {
             .unwrap();
 
         Ok(Self {
-            _context: context,
+            _core_listener: core_listener,
             core,
+            _context: context,
             token,
             event_loop,
             to_niri,
@@ -584,7 +586,11 @@ impl PipeWire {
                         }
 
                         let mut format = VideoInfoRaw::new();
-                        format.parse(pod).unwrap();
+                        if let Err(err) = format.parse(pod) {
+                            warn!("error parsing VideoInfoRaw: {err:?}");
+                            stop_cast();
+                            return;
+                        }
                         debug!("got format = {format:?}");
 
                         let format_size = Size::from((format.size().width, format.size().height));
@@ -609,10 +615,14 @@ impl PipeWire {
                         };
 
                         let max_frame_rate = format.max_framerate();
-                        let min_frame_time = Duration::from_micros(
-                            1_000_000 * u64::from(max_frame_rate.denom)
-                                / u64::from(max_frame_rate.num),
-                        );
+                        let min_frame_time = if max_frame_rate.num > 0 {
+                            Duration::from_micros(
+                                1_000_000u64.saturating_mul(u64::from(max_frame_rate.denom))
+                                    / u64::from(max_frame_rate.num),
+                            )
+                        } else {
+                            Duration::ZERO
+                        };
                         inner.min_time_between_frames = min_frame_time;
 
                         // We have following cases when param_changed:
@@ -631,7 +641,11 @@ impl PipeWire {
                         //
                         //    Set CastState to Ready and set buffer to SHM.
 
-                        let object = pod.as_object().unwrap();
+                        let Ok(object) = pod.as_object() else {
+                            warn!("format pod is not an object");
+                            stop_cast();
+                            return;
+                        };
                         let prop_modifier =
                             object.find_prop(spa::utils::Id(FormatProperties::VideoModifier.0));
 
@@ -1333,6 +1347,12 @@ impl Cast {
 
         unsafe {
             let spa_buffer = (*buffer).buffer;
+            if spa_buffer.is_null() || (*spa_buffer).n_datas == 0 || (*spa_buffer).datas.is_null() {
+                warn!("invalid spa_buffer in dequeue_buffer_and_render");
+                drop(inner);
+                return_unused_buffer(&self.stream, pw_buffer);
+                return false;
+            }
 
             if self.cursor_mode == CursorMode::Metadata {
                 add_cursor_metadata(renderer, spa_buffer, cursor_data, redraw_cursor);
@@ -1345,21 +1365,26 @@ impl Cast {
 
             let res = match (*(*spa_buffer).datas).type_ {
                 x if x == DataType::DmaBuf.as_raw() => {
-                    let dmabuf = inner_.dmabufs[&fd].clone();
-                    render_to_dmabuf(renderer, damage_tracker, dmabuf, elements, states)
-                        .map(|x| (x, SharingBuf::Dma))
+                    if let Some(dmabuf) = inner_.dmabufs.get(&fd).cloned() {
+                        render_to_dmabuf(renderer, damage_tracker, dmabuf, elements, states)
+                            .map(|x| (x, SharingBuf::Dma))
+                    } else {
+                        Err(anyhow::anyhow!("unknown dmabuf fd {fd}"))
+                    }
                 }
                 x if x == DataType::MemFd.as_raw() => {
-                    let shmbuf = &inner_.shmbufs[&fd];
+                    if let Some(shmbuf) = inner_.shmbufs.get(&fd) {
+                        let fourcc = if alpha {
+                            Fourcc::Argb8888
+                        } else {
+                            Fourcc::Xrgb8888
+                        };
 
-                    let fourcc = if alpha {
-                        Fourcc::Argb8888
+                        render_to_shmbuf(renderer, damage_tracker, shmbuf, fourcc, elements, states)
+                            .map(|()| (SyncPoint::signaled(), SharingBuf::Shm(shmbuf.layout)))
                     } else {
-                        Fourcc::Xrgb8888
-                    };
-
-                    render_to_shmbuf(renderer, damage_tracker, shmbuf, fourcc, elements, states)
-                        .map(|()| (SyncPoint::signaled(), SharingBuf::Shm(shmbuf.layout)))
+                        Err(anyhow::anyhow!("unknown shmbuf fd {fd}"))
+                    }
                 }
                 _ => Err(anyhow::anyhow!(
                     "unknown data type in dequeue_buffer_and_render"
@@ -1406,6 +1431,11 @@ impl Cast {
 
         unsafe {
             let spa_buffer = (*buffer).buffer;
+            if spa_buffer.is_null() || (*spa_buffer).n_datas == 0 || (*spa_buffer).datas.is_null() {
+                warn!("invalid spa_buffer in dequeue_buffer_and_clear");
+                return_unused_buffer(&self.stream, pw_buffer);
+                return false;
+            }
 
             if self.cursor_mode == CursorMode::Metadata {
                 add_invisible_cursor(spa_buffer);
@@ -1413,16 +1443,22 @@ impl Cast {
 
             let fd = (*(*spa_buffer).datas).fd;
 
-            let res = match (*(*(*buffer).buffer).datas).type_ {
+            let res = match (*(*spa_buffer).datas).type_ {
                 x if x == DataType::DmaBuf.as_raw() => {
-                    let dmabuf = self.inner.borrow().dmabufs[&fd].clone();
-                    clear_dmabuf(renderer, dmabuf).map(|x| (x, SharingBuf::Dma))
+                    if let Some(dmabuf) = self.inner.borrow().dmabufs.get(&fd).cloned() {
+                        clear_dmabuf(renderer, dmabuf).map(|x| (x, SharingBuf::Dma))
+                    } else {
+                        Err(anyhow::anyhow!("unknown dmabuf fd {fd}"))
+                    }
                 }
                 x if x == DataType::MemFd.as_raw() => {
                     let inner = self.inner.borrow();
-                    let shmbuf = &inner.shmbufs[&fd];
-                    clear_shmbuf(shmbuf);
-                    Ok((SyncPoint::signaled(), SharingBuf::Shm(shmbuf.layout)))
+                    if let Some(shmbuf) = inner.shmbufs.get(&fd) {
+                        clear_shmbuf(shmbuf);
+                        Ok((SyncPoint::signaled(), SharingBuf::Shm(shmbuf.layout)))
+                    } else {
+                        Err(anyhow::anyhow!("unknown shmbuf fd {fd}"))
+                    }
                 }
                 _ => Err(anyhow::anyhow!(
                     "unknown data type in dequeue_buffer_and_clear"
@@ -1476,7 +1512,12 @@ impl CastInner {
                 };
 
                 unsafe {
+                    ensure!(!buffer.is_null(), "null pw_buffer in on_add_buffer");
                     let spa_buffer = (*buffer).buffer;
+                    ensure!(
+                        !spa_buffer.is_null() && !(*spa_buffer).datas.is_null(),
+                        "null spa_buffer in on_add_buffer"
+                    );
 
                     let fourcc = if alpha {
                         Fourcc::Argb8888
@@ -1488,13 +1529,21 @@ impl CastInner {
                         .context("error allocating dmabuf")?;
 
                     let plane_count = dmabuf.num_planes();
-                    assert_eq!((*spa_buffer).n_datas as usize, plane_count);
+                    ensure!(
+                        (*spa_buffer).n_datas as usize == plane_count && plane_count > 0,
+                        "unexpected dma plane count: {} != {plane_count}",
+                        (*spa_buffer).n_datas
+                    );
 
                     for (i, (fd, (stride, offset))) in
                         zip(dmabuf.handles(), zip(dmabuf.strides(), dmabuf.offsets())).enumerate()
                     {
                         let spa_data = (*spa_buffer).datas.add(i);
-                        assert!((*spa_data).type_ & (1 << DataType::DmaBuf.as_raw()) > 0);
+                        ensure!(
+                            (*spa_data).type_ & (1 << DataType::DmaBuf.as_raw()) > 0,
+                            "spa_data does not support DmaBuf"
+                        );
+                        ensure!(!(*spa_data).chunk.is_null(), "null spa_chunk");
 
                         (*spa_data).type_ = DataType::DmaBuf.as_raw();
 
@@ -1517,7 +1566,10 @@ impl CastInner {
                     }
 
                     let fd = (*(*spa_buffer).datas).fd;
-                    assert!(self.dmabufs.insert(fd, dmabuf).is_none());
+                    ensure!(
+                        self.dmabufs.insert(fd, dmabuf).is_none(),
+                        "duplicate dmabuf fd {fd}"
+                    );
                 }
 
                 Ok(self.dmabufs.len() == 1)
@@ -1525,14 +1577,27 @@ impl CastInner {
             None => {
                 trace!("pw stream: add_buffer (shm), size={size:?}, alpha={alpha}");
                 unsafe {
+                    ensure!(!buffer.is_null(), "null pw_buffer in on_add_buffer");
                     let spa_buffer = (*buffer).buffer;
+                    ensure!(
+                        !spa_buffer.is_null() && !(*spa_buffer).datas.is_null(),
+                        "null spa_buffer in on_add_buffer"
+                    );
 
                     let shmbuf = allocate_shmbuf(size).context("error allocating shmbuf")?;
 
-                    assert_eq!((*spa_buffer).n_datas as usize, SHM_BLOCKS);
+                    ensure!(
+                        (*spa_buffer).n_datas as usize == SHM_BLOCKS,
+                        "unexpected shm block count: {} != {SHM_BLOCKS}",
+                        (*spa_buffer).n_datas
+                    );
 
                     let spa_data = (*spa_buffer).datas;
-                    assert!((*spa_data).type_ & (1 << DataType::MemFd.as_raw()) > 0);
+                    ensure!(
+                        (*spa_data).type_ & (1 << DataType::MemFd.as_raw()) > 0,
+                        "spa_data does not support MemFd"
+                    );
+                    ensure!(!(*spa_data).chunk.is_null(), "null spa_chunk");
 
                     (*spa_data).type_ = DataType::MemFd.as_raw();
                     (*spa_data).maxsize = shmbuf.layout.size;
@@ -1544,7 +1609,10 @@ impl CastInner {
                     (*chunk).offset = 0;
 
                     let fd = (*(*spa_buffer).datas).fd;
-                    assert!(self.shmbufs.insert(fd, shmbuf).is_none());
+                    ensure!(
+                        self.shmbufs.insert(fd, shmbuf).is_none(),
+                        "duplicate shmbuf fd {fd}"
+                    );
                 }
 
                 Ok(self.shmbufs.len() == 1)
@@ -1557,18 +1625,28 @@ impl CastInner {
             .retain(|(buf, _)| buf.as_ptr() != buffer);
 
         unsafe {
+            if buffer.is_null() {
+                return;
+            }
             let spa_buffer = (*buffer).buffer;
+            if spa_buffer.is_null() || (*spa_buffer).n_datas == 0 || (*spa_buffer).datas.is_null() {
+                warn!("pw stream: remove_buffer with empty/null spa_buffer");
+                return;
+            }
             let spa_data = (*spa_buffer).datas;
 
             if (*spa_data).type_ == DataType::DmaBuf.as_raw() {
                 trace!("pw stream: remove_buffer (dma)");
-                assert!((*spa_buffer).n_datas > 0);
-
                 let fd = (*spa_data).fd;
                 self.dmabufs.remove(&fd);
             } else if (*spa_data).type_ == DataType::MemFd.as_raw() {
                 trace!("pw stream: remove_buffer (shm)");
-                assert_eq!((*spa_buffer).n_datas, SHM_BLOCKS as u32);
+                if (*spa_buffer).n_datas != SHM_BLOCKS as u32 {
+                    warn!(
+                        "pw stream: remove_buffer (shm) unexpected n_datas={}",
+                        (*spa_buffer).n_datas
+                    );
+                }
 
                 let fd = (*spa_data).fd;
                 self.shmbufs.remove(&fd);
@@ -1803,7 +1881,7 @@ unsafe fn add_invisible_cursor(spa_buffer: *mut spa_buffer) {
         let cursor_meta_ptr: *mut spa_meta_cursor = spa_buffer_find_meta_data(
             spa_buffer,
             SPA_META_Cursor,
-            mem::size_of::<spa_meta_cursor>(),
+            CURSOR_META_SIZE,
         )
         .cast();
         let Some(cursor_meta) = cursor_meta_ptr.as_mut() else {
@@ -1855,7 +1933,7 @@ unsafe fn add_cursor_metadata(
         let cursor_meta_ptr: *mut spa_meta_cursor = spa_buffer_find_meta_data(
             spa_buffer,
             SPA_META_Cursor,
-            mem::size_of::<spa_meta_cursor>(),
+            CURSOR_META_SIZE,
         )
         .cast();
         let Some(cursor_meta) = cursor_meta_ptr.as_mut() else {
@@ -1896,7 +1974,7 @@ unsafe fn add_cursor_metadata(
             min(cursor_data.size.w, CURSOR_WIDTH as i32),
             min(cursor_data.size.h, CURSOR_HEIGHT as i32),
         );
-        if size.w == 0 || size.h == 0 {
+        if size.w <= 0 || size.h <= 0 {
             trace!("cursor is invisible, skipping rendering");
             return;
         }
@@ -1931,6 +2009,14 @@ unsafe fn add_cursor_metadata(
                 return;
             }
         };
+
+        if pixels.len() > CURSOR_BITMAP_SIZE {
+            warn!(
+                "rendered cursor bitmap too large ({} > {CURSOR_BITMAP_SIZE})",
+                pixels.len()
+            );
+            return;
+        }
 
         bitmap_slice[..pixels.len()].copy_from_slice(pixels);
 

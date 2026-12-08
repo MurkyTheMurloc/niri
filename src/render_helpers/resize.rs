@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use glam::{Mat3, Vec2};
@@ -104,10 +103,10 @@ impl ResizeRenderElement {
                     Uniform::new("niri_corner_radius", <[f32; 4]>::from(corner_radius)),
                     Uniform::new("niri_clip_to_geometry", clip_to_geometry),
                 ]),
-                HashMap::from([
-                    (String::from("niri_tex_prev"), texture_prev),
-                    (String::from("niri_tex_next"), texture_next),
-                ]),
+                Some(Rc::from([
+                    ("niri_tex_prev", texture_prev),
+                    ("niri_tex_next", texture_next),
+                ])),
                 Kind::Unspecified,
             )
             .with_location(area.loc),

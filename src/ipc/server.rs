@@ -1,13 +1,16 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::fs::{self, DirBuilder, Permissions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::{env, io, process};
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use async_channel::{Receiver, Sender, TrySendError};
 use calloop::futures::Scheduler;
 use calloop::io::Async;
@@ -43,6 +46,12 @@ use crate::window::Mapped;
 // number in our buffer, we drop that event stream client.
 const EVENT_STREAM_BUFFER_SIZE: usize = 64;
 
+// Maximum size of a single JSON IPC request line (1 MiB) to prevent OOM DoS from local clients.
+const MAX_IPC_REQUEST_BYTES: usize = 1024 * 1024;
+
+// Maximum number of concurrent IPC client connections to prevent FD / task exhaustion.
+const MAX_IPC_CLIENTS: usize = 128;
+
 pub struct IpcServer {
     /// Path to the IPC socket.
     ///
@@ -50,6 +59,8 @@ pub struct IpcServer {
     pub socket_path: Option<PathBuf>,
     event_streams: Rc<RefCell<Vec<EventStreamSender>>>,
     event_stream_state: Rc<RefCell<EventStreamState>>,
+    active_clients: Rc<Cell<usize>>,
+    seen_scratch: RefCell<HashSet<u64>>,
 }
 
 struct ClientCtx {
@@ -60,15 +71,30 @@ struct ClientCtx {
     event_stream_state: Rc<RefCell<EventStreamState>>,
 }
 
+struct ActiveClientGuard(Rc<Cell<usize>>);
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
 struct EventStreamClient {
-    events: Receiver<Event>,
+    events: Receiver<Arc<[u8]>>,
     disconnect: Receiver<()>,
     write: Box<dyn AsyncWrite + Unpin>,
+    _client_guard: ActiveClientGuard,
 }
 
 struct EventStreamSender {
-    events: Sender<Event>,
+    events: Sender<Arc<[u8]>>,
     disconnect: Sender<()>,
+}
+
+fn serialize_event(event: &Event) -> anyhow::Result<Arc<[u8]>> {
+    let mut buf = serde_json::to_vec(event).context("error formatting event")?;
+    buf.push(b'\n');
+    Ok(buf.into())
 }
 
 impl IpcServer {
@@ -81,10 +107,14 @@ impl IpcServer {
         let socket_path = if let Some(wayland_socket_name) = wayland_socket_name {
             let wayland_socket_name = wayland_socket_name.to_string_lossy();
             let socket_name = format!("niri.{wayland_socket_name}.{}.sock", process::id());
-            let mut socket_path = socket_dir();
+            let mut socket_path = socket_dir().context("error preparing IPC socket directory")?;
             socket_path.push(socket_name);
 
             let listener = UnixListener::bind(&socket_path).context("error binding socket")?;
+            if let Err(err) = fs::set_permissions(&socket_path, Permissions::from_mode(0o600)) {
+                let _ = unlink(&socket_path);
+                return Err(err).context("error setting IPC socket permissions");
+            }
             listener
                 .set_nonblocking(true)
                 .context("error setting socket to non-blocking")?;
@@ -111,14 +141,28 @@ impl IpcServer {
             socket_path,
             event_streams: Rc::new(RefCell::new(Vec::new())),
             event_stream_state: Rc::new(RefCell::new(EventStreamState::default())),
+            active_clients: Rc::new(Cell::new(0)),
+            seen_scratch: RefCell::new(HashSet::new()),
         })
     }
 
     fn send_event(&self, event: Event) {
         let mut streams = self.event_streams.borrow_mut();
+        if streams.is_empty() {
+            return;
+        }
+
+        let payload = match serialize_event(&event) {
+            Ok(payload) => payload,
+            Err(err) => {
+                warn!("error serializing IPC event: {err:?}");
+                return;
+            }
+        };
+
         let mut to_remove = Vec::new();
         for (idx, stream) in streams.iter_mut().enumerate() {
-            match stream.events.try_send(event.clone()) {
+            match stream.events.try_send(Arc::clone(&payload)) {
                 Ok(()) => (),
                 Err(TrySendError::Closed(_)) => to_remove.push(idx),
                 Err(TrySendError::Full(_)) => {
@@ -133,7 +177,7 @@ impl IpcServer {
 
         for idx in to_remove.into_iter().rev() {
             let stream = streams.swap_remove(idx);
-            let _ = stream.disconnect.send_blocking(());
+            let _ = stream.disconnect.try_send(());
         }
     }
 }
@@ -146,17 +190,82 @@ impl Drop for IpcServer {
     }
 }
 
-fn socket_dir() -> PathBuf {
-    BaseDirs::new()
+fn socket_dir() -> anyhow::Result<PathBuf> {
+    if let Some(runtime_dir) = BaseDirs::new()
         .as_ref()
         .and_then(|x| x.runtime_dir())
         .map(|x| x.to_owned())
-        .unwrap_or_else(env::temp_dir)
+    {
+        return Ok(runtime_dir);
+    }
+
+    // Fallback to a private user-owned 0o700 subdirectory when XDG_RUNTIME_DIR is unset.
+    let uid = unsafe { libc::getuid() };
+    let dir = env::temp_dir().join(format!("niri-runtime-{uid}"));
+    match DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => (),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(&dir)
+                .context("error inspecting fallback IPC socket directory")?;
+            if !meta.file_type().is_dir() || meta.uid() != uid || (meta.mode() & 0o077) != 0 {
+                bail!(
+                    "fallback IPC directory {} has unsafe ownership or permissions",
+                    dir.display()
+                );
+            }
+        }
+        Err(err) => return Err(err).context("error creating fallback IPC socket directory"),
+    }
+    Ok(dir)
+}
+
+fn verify_peer_uid(stream: &UnixStream) -> bool {
+    let expected_uid = unsafe { libc::getuid() };
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        rc == 0 && len as usize == std::mem::size_of::<libc::ucred>() && cred.uid == expected_uid
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+        rc == 0 && euid == expected_uid
+    }
 }
 
 fn on_new_ipc_client(state: &mut State, stream: UnixStream) {
     let _span = tracy_client::span!("on_new_ipc_client");
     trace!("new IPC client connected");
+
+    if !verify_peer_uid(&stream) {
+        warn!("rejecting IPC client with mismatched peer UID");
+        return;
+    }
+
+    let ipc_server = state.niri.ipc_server.as_ref().unwrap();
+    let active = ipc_server.active_clients.get();
+    if active >= MAX_IPC_CLIENTS {
+        warn!("rejecting IPC client: reached max concurrent clients ({MAX_IPC_CLIENTS})");
+        return;
+    }
 
     let stream = match state.niri.event_loop.adapt_io(stream) {
         Ok(stream) => stream,
@@ -166,7 +275,8 @@ fn on_new_ipc_client(state: &mut State, stream: UnixStream) {
         }
     };
 
-    let ipc_server = state.niri.ipc_server.as_ref().unwrap();
+    ipc_server.active_clients.set(active + 1);
+    let client_guard = ActiveClientGuard(ipc_server.active_clients.clone());
 
     let ctx = ClientCtx {
         event_loop: state.niri.event_loop.clone(),
@@ -177,7 +287,7 @@ fn on_new_ipc_client(state: &mut State, stream: UnixStream) {
     };
 
     let future = async move {
-        if let Err(err) = handle_client(ctx, stream).await {
+        if let Err(err) = handle_client(ctx, stream, client_guard).await {
             warn!("error handling IPC client: {err:?}");
         }
     };
@@ -186,16 +296,27 @@ fn on_new_ipc_client(state: &mut State, stream: UnixStream) {
     }
 }
 
-async fn handle_client(ctx: ClientCtx, stream: Async<'static, UnixStream>) -> anyhow::Result<()> {
+async fn handle_client(
+    ctx: ClientCtx,
+    stream: Async<'static, UnixStream>,
+    client_guard: ActiveClientGuard,
+) -> anyhow::Result<()> {
     let (read, mut write) = stream.split();
     let mut read = BufReader::new(read);
 
     loop {
-        // Don't keep buf around to avoid clients wasting RAM by filling it with bogus data.
+        // Don't keep buf around to avoid clients wasting RAM by filling it with bogus data,
+        // and bound the line length to prevent OOM DoS.
         let mut buf = Vec::new();
-        let res = read.read_until(b'\n', &mut buf).await;
+        let res = (&mut read)
+            .take((MAX_IPC_REQUEST_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)
+            .await;
         match res {
             Ok(0) => return Ok(()),
+            Ok(n) if n > MAX_IPC_REQUEST_BYTES => {
+                bail!("IPC request exceeded maximum size of {MAX_IPC_REQUEST_BYTES} bytes");
+            }
             Ok(_) => (),
             // Normal client disconnection.
             Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
@@ -235,6 +356,7 @@ async fn handle_client(ctx: ClientCtx, stream: Async<'static, UnixStream>) -> an
                 events: events_rx,
                 disconnect: disconnect_rx,
                 write: Box::new(write) as _,
+                _client_guard: client_guard,
             };
             let future = async move {
                 if let Err(err) = handle_event_stream_client(client).await {
@@ -249,8 +371,9 @@ async fn handle_client(ctx: ClientCtx, stream: Async<'static, UnixStream>) -> an
             {
                 let state = ctx.event_stream_state.borrow();
                 for event in state.replicate() {
+                    let payload = serialize_event(&event)?;
                     events_tx
-                        .try_send(event)
+                        .try_send(payload)
                         .expect("initial event burst had more events than buffer size");
                 }
             }
@@ -494,12 +617,10 @@ async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result
         events,
         disconnect,
         mut write,
+        _client_guard,
     } = client;
 
-    while let Ok(event) = events.recv().await {
-        let mut buf = serde_json::to_vec(&event).context("error formatting event")?;
-        buf.push(b'\n');
-
+    while let Ok(buf) = events.recv().await {
         let res = select_biased! {
             _ = disconnect.recv().fuse() => return Ok(()),
             res = write.write_all(&buf).fuse() => res,
@@ -562,6 +683,15 @@ impl State {
     }
 
     pub fn ipc_refresh_keyboard_layout_index(&mut self) {
+        if !self.niri.keyboard_layout_dirty {
+            return;
+        }
+        self.niri.keyboard_layout_dirty = false;
+
+        if self.niri.ipc_server.is_none() {
+            return;
+        }
+
         let keyboard = self.niri.seat.get_keyboard().unwrap();
         let idx = keyboard.with_xkb_state(self, |context| {
             let xkb = context.xkb().lock().unwrap();
@@ -605,7 +735,8 @@ impl State {
         let focused_ws_id = layout.active_workspace().map(|ws| ws.id().get());
 
         // Check for workspace changes.
-        let mut seen = HashSet::new();
+        let mut seen = server.seen_scratch.borrow_mut();
+        seen.clear();
         let mut need_workspaces_changed = false;
         for (mon, ws_idx, ws) in layout.workspaces() {
             let id = ws.id().get();
@@ -705,7 +836,8 @@ impl State {
         let mut batch_change_layouts: Vec<(u64, WindowLayout)> = Vec::new();
 
         // Check for window changes.
-        let mut seen = HashSet::new();
+        let mut seen = server.seen_scratch.borrow_mut();
+        seen.clear();
         let mut focused_id = None;
         layout.with_windows(|mapped, _, ws_id, window_layout| {
             let id = mapped.id().get();
@@ -821,7 +953,8 @@ impl State {
         let state = &mut state.casts;
 
         let mut events = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = server.seen_scratch.borrow_mut();
+        seen.clear();
 
         // Check PipeWire screencasts.
         #[cfg(feature = "xdp-gnome-screencast")]

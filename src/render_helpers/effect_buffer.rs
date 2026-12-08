@@ -9,10 +9,14 @@ use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::{
     Bind as _, Color32F, ContextId, FrameContext as _, Offscreen as _, Renderer as _, Texture,
 };
-use smithay::utils::{Buffer, Logical, Physical, Scale, Size, Transform};
+use smithay::utils::{Buffer, Logical, Physical, Rectangle, Scale, Size, Transform};
 
 use crate::niri::OutputRenderElements;
 use crate::render_helpers::blur::{Blur, BlurOptions};
+
+/// Number of frames without being prepared/rendered before an EffectBuffer releases its GPU
+/// textures (avoiding indefinite ~75 MB/target VRAM retention after one-off screenshots/casts).
+const IDLE_EVICTION_FRAMES: u32 = 60;
 
 #[derive(Debug)]
 pub struct EffectBuffer {
@@ -35,6 +39,21 @@ pub struct EffectBuffer {
 
     /// Commit counter that takes into account both original and blurred texture changes.
     commit_counter: CommitCounter,
+
+    /// Reusable storage for subregion-filtered damage rects in XrayElement::draw.
+    pub(super) subregion_damage: Vec<Rectangle<i32, Physical>>,
+    /// Reusable storage for subregion-filtered opaque rects in XrayElement::draw.
+    pub(super) subregion_opaque: Vec<Rectangle<i32, Physical>>,
+
+    /// Whether the most recently prepared elements list was empty (all-transparent offscreen,
+    /// so blurring can be skipped entirely).
+    is_empty: bool,
+
+    /// Counts consecutive frame clears during which this buffer was not sampled.
+    idle_frames: u32,
+    /// Counts frames since blur last ran, so intermediate mip levels can be evicted on static wallpapers.
+    frames_since_reblur: u32,
+    used_this_frame: bool,
 }
 
 #[derive(Debug)]
@@ -83,6 +102,19 @@ impl EffectBuffer {
             offscreen: None,
             blur: None,
             commit_counter: CommitCounter::default(),
+            subregion_damage: Vec::new(),
+            subregion_opaque: Vec::new(),
+            is_empty: true,
+            idle_frames: 0,
+            frames_since_reblur: 0,
+            used_this_frame: false,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match &self.elements {
+            Elements::New(elements) => elements.is_empty(),
+            Elements::Unchanged(_) => self.is_empty,
         }
     }
 
@@ -139,7 +171,57 @@ impl EffectBuffer {
         elements
     }
 
+    pub fn clear_elements_and_tick(&mut self) {
+        match &mut self.elements {
+            Elements::Unchanged(elements) | Elements::New(elements) => elements.clear(),
+        }
+
+        if self.used_this_frame {
+            self.used_this_frame = false;
+            self.idle_frames = 0;
+
+            // On static wallpapers where the blurred result is cached, evict intermediate
+            // blur mip textures after IDLE_EVICTION_FRAMES while keeping `offscreen.blurred`.
+            if self
+                .offscreen
+                .as_ref()
+                .is_some_and(|o| o.blurred.is_some())
+            {
+                self.frames_since_reblur = self.frames_since_reblur.saturating_add(1);
+                if self.frames_since_reblur >= IDLE_EVICTION_FRAMES {
+                    if let Some(blur) = &mut self.blur {
+                        blur.drop_intermediate_mips();
+                    }
+                }
+            }
+        } else if self.offscreen.is_some() || self.blur.is_some() {
+            self.idle_frames = self.idle_frames.saturating_add(1);
+            if self.idle_frames >= IDLE_EVICTION_FRAMES {
+                self.clear_gpu_resources();
+            }
+        }
+    }
+
+    pub fn clear_gpu_resources(&mut self) {
+        self.offscreen = None;
+        self.blur = None;
+        self.subregion_damage = Vec::new();
+        self.subregion_opaque = Vec::new();
+        match &mut self.elements {
+            Elements::Unchanged(elements) | Elements::New(elements) => {
+                elements.clear();
+                elements.shrink_to_fit();
+            }
+        }
+        self.idle_frames = 0;
+        self.frames_since_reblur = 0;
+        self.used_this_frame = false;
+    }
+
     pub fn prepare(&mut self, renderer: &mut GlesRenderer, blur: bool) -> bool {
+        self.used_this_frame = true;
+        self.idle_frames = 0;
+
         if let Err(err) = self.prepare_offscreen(renderer) {
             warn!("error preparing offscreen: {err:?}");
             return false;
@@ -236,6 +318,12 @@ impl EffectBuffer {
             }
         };
 
+        let was_empty = self.is_empty;
+        self.is_empty = elements.is_empty();
+        if self.is_empty {
+            self.blur = None;
+        }
+
         let res = {
             let mut target = renderer
                 .bind(&mut offscreen.texture)
@@ -248,7 +336,7 @@ impl EffectBuffer {
 
         offscreen.states = res.states;
 
-        if res.damage.is_some() {
+        if res.damage.is_some() || was_empty != self.is_empty {
             self.commit_counter.increment();
 
             // Original texture changed; reset the blurred texture.
@@ -263,6 +351,12 @@ impl EffectBuffer {
     }
 
     fn prepare_blur(&mut self, renderer: &mut GlesRenderer) -> anyhow::Result<()> {
+        if self.is_empty {
+            // Blurring an all-transparent offscreen texture produces an identical transparent
+            // texture; skip allocating the blur mip chain (~44 MB VRAM @ 4K) and all blur passes.
+            return Ok(());
+        }
+
         let offscreen = self.offscreen.as_mut().context("missing offscreen")?;
         if offscreen.blurred.is_some() {
             // Already rendered.
@@ -302,9 +396,11 @@ impl EffectBuffer {
     }
 
     pub fn render(&mut self, frame: &mut GlesFrame, blur: bool) -> anyhow::Result<GlesTexture> {
+        self.used_this_frame = true;
+        self.idle_frames = 0;
         let offscreen = self.offscreen.as_mut().context("offscreen is missing")?;
 
-        if !blur {
+        if !blur || self.is_empty {
             return Ok(offscreen.texture.clone());
         }
 
@@ -317,6 +413,7 @@ impl EffectBuffer {
             let blurred = blur
                 .render(renderer, &offscreen.texture, self.blur_options)
                 .context("error rendering blur")?;
+            self.frames_since_reblur = 0;
             offscreen.blurred.insert(blurred).clone()
         };
 

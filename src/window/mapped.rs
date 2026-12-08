@@ -116,7 +116,7 @@ pub struct Mapped {
     animate_serials: Vec<Serial>,
 
     /// Snapshot right before an animated commit, without popups.
-    animation_snapshot: Option<LayoutElementRenderSnapshot>,
+    animation_snapshot: Option<Box<LayoutElementRenderSnapshot>>,
 
     /// State for the logic to request a size once (for floating windows).
     request_size_once: Option<RequestSizeOnce>,
@@ -193,6 +193,13 @@ pub struct Mapped {
 
     /// Most recent monotonic time when the window had the focus.
     focus_timestamp: Option<Duration>,
+
+    /// Cached last pending `Activated` state written to `toplevel` to avoid instantiating
+    /// `server_pending` on every event-loop refresh tick.
+    last_activated: Option<bool>,
+
+    /// Cached last pending `bounds` written to `toplevel`.
+    last_bounds: Cell<Option<Size<i32, Logical>>>,
 }
 
 niri_render_elements! {
@@ -312,6 +319,8 @@ impl Mapped {
             is_pending_maximized: false,
             uncommitted_maximized: Vec::new(),
             focus_timestamp: None,
+            last_activated: None,
+            last_bounds: Cell::new(None),
         };
 
         rv.is_maximized = rv.sizing_mode().is_maximized();
@@ -458,7 +467,7 @@ impl Mapped {
     }
 
     pub fn store_animation_snapshot(&mut self, renderer: &mut GlesRenderer) {
-        self.animation_snapshot = Some(self.render_snapshot(renderer));
+        self.animation_snapshot = Some(Box::new(self.render_snapshot(renderer)));
     }
 
     pub fn take_pending_transaction(&mut self, commit_serial: Serial) -> Option<Transaction> {
@@ -987,6 +996,11 @@ impl LayoutElement for Mapped {
     }
 
     fn set_activated(&mut self, active: bool) {
+        if self.last_activated == Some(active) {
+            return;
+        }
+        self.last_activated = Some(active);
+
         let changed = self.toplevel().with_pending_state(|state| {
             if active {
                 state.states.set(xdg_toplevel::State::Activated)
@@ -1010,6 +1024,11 @@ impl LayoutElement for Mapped {
     }
 
     fn set_bounds(&self, bounds: Size<i32, Logical>) {
+        if self.last_bounds.get() == Some(bounds) {
+            return;
+        }
+        self.last_bounds.set(Some(bounds));
+
         self.toplevel().with_pending_state(|state| {
             state.bounds = Some(bounds);
         });
@@ -1367,7 +1386,7 @@ impl LayoutElement for Mapped {
     }
 
     fn take_animation_snapshot(&mut self) -> Option<LayoutElementRenderSnapshot> {
-        self.animation_snapshot.take()
+        self.animation_snapshot.take().map(|s| *s)
     }
 
     fn set_interactive_resize(&mut self, data: Option<InteractiveResizeData>) {

@@ -66,10 +66,12 @@ impl CompositorHandler for State {
             root_surface = parent;
         }
 
-        // Update the cached root surface.
-        self.niri
-            .root_surface
-            .insert(surface.clone(), root_surface.clone());
+        // Update the cached root surface only when changed to avoid per-commit WlSurface clones.
+        if self.niri.root_surface.get(surface) != Some(&root_surface) {
+            self.niri
+                .root_surface
+                .insert(surface.clone(), root_surface.clone());
+        }
 
         if is_sync_subsurface(surface) {
             return;
@@ -77,7 +79,8 @@ impl CompositorHandler for State {
 
         if surface == &root_surface {
             // This is a root surface commit. It might have mapped a previously-unmapped toplevel.
-            if let Entry::Occupied(entry) = self.niri.unmapped_windows.entry(surface.clone()) {
+            if !self.niri.unmapped_windows.is_empty() {
+                if let Entry::Occupied(entry) = self.niri.unmapped_windows.entry(surface.clone()) {
                 if is_mapped(surface) {
                     // The toplevel got mapped.
                     let Unmapped {
@@ -257,6 +260,7 @@ impl CompositorHandler for State {
                 }
                 return;
             }
+            }
 
             // This is a commit of a previously-mapped root or a non-toplevel root.
             if let Some((mapped, output)) = self.niri.layout.find_window_and_output(surface) {
@@ -268,20 +272,24 @@ impl CompositorHandler for State {
                 // This is a commit of a previously-mapped toplevel.
                 let is_mapped = is_mapped(surface);
 
-                // Must start the close animation before window.on_commit().
-                let transaction = Transaction::new();
-                if !is_mapped {
+                // Must start the close animation before window.on_commit(). Only allocate a
+                // Transaction when actually unmapping.
+                let transaction = if !is_mapped {
+                    let transaction = Transaction::new();
                     let blocker = transaction.blocker();
                     self.backend.with_primary_renderer(|renderer| {
                         self.niri
                             .layout
                             .start_close_animation_for_window(renderer, &window, blocker);
                     });
-                }
+                    Some(transaction)
+                } else {
+                    None
+                };
 
                 window.on_commit();
 
-                if !is_mapped {
+                if let Some(transaction) = transaction {
                     // The toplevel got unmapped.
                     //
                     // Test client: wleird-unmap.
@@ -424,14 +432,20 @@ impl CompositorHandler for State {
                             .buffer_delta
                             .take();
                         if let Some(buffer_delta) = buffer_delta {
-                            cursor_image_attributes.hotspot -= buffer_delta;
+                            cursor_image_attributes.hotspot.x = cursor_image_attributes
+                                .hotspot
+                                .x
+                                .saturating_sub(buffer_delta.x);
+                            cursor_image_attributes.hotspot.y = cursor_image_attributes
+                                .hotspot
+                                .y
+                                .saturating_sub(buffer_delta.y);
                         }
                     }
                 });
             }
 
-            // FIXME: granular redraws for cursors.
-            self.niri.queue_redraw_all();
+            self.niri.queue_redraw_outputs_overlapping_pointer();
             return;
         }
 
@@ -450,12 +464,12 @@ impl CompositorHandler for State {
                         .buffer_delta
                         .take()
                         .unwrap_or_default();
-                    dnd_icon.offset += buffer_delta;
+                    dnd_icon.offset.x = dnd_icon.offset.x.saturating_add(buffer_delta.x);
+                    dnd_icon.offset.y = dnd_icon.offset.y.saturating_add(buffer_delta.y);
                 });
             }
 
-            // FIXME: granular redraws for cursors.
-            self.niri.queue_redraw_all();
+            self.niri.queue_redraw_outputs_overlapping_pointer();
             return;
         }
 
@@ -497,9 +511,11 @@ impl CompositorHandler for State {
             }
         }
 
-        self.niri
-            .root_surface
-            .retain(|k, v| k != surface && v != surface);
+        let removed_root = self.niri.root_surface.remove(surface);
+        // Only scan the rest of the map if the destroyed surface was itself a root surface.
+        if removed_root.as_ref() == Some(surface) {
+            self.niri.root_surface.retain(|_, v| v != surface);
+        }
 
         // The object destruction order is not guaranteed to follow the logical role order. So for
         // example when a client disconnects unexpectedly, WlSurface::destroyed() may be called

@@ -1,6 +1,7 @@
+use std::rc::Rc;
+
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement, UnderlyingStorage};
-use smithay::backend::renderer::gles::GlesTexture;
 use smithay::backend::renderer::utils::{CommitCounter, OpaqueRegions};
 use smithay::backend::renderer::{ContextId, Frame as _, ImportMem, Renderer, Texture};
 use smithay::utils::user_data::UserDataMap;
@@ -17,7 +18,7 @@ pub struct TextureBuffer<T: Texture> {
     texture: T,
     scale: Scale<f64>,
     transform: Transform,
-    opaque_regions: Vec<Rectangle<i32, Buffer>>,
+    opaque_regions: Option<Rc<[Rectangle<i32, Buffer>]>>,
 }
 
 /// Render element for a [`TextureBuffer`].
@@ -46,7 +47,7 @@ impl<T: Texture> TextureBuffer<T> {
             texture,
             scale: scale.into(),
             transform,
-            opaque_regions,
+            opaque_regions: (!opaque_regions.is_empty()).then(|| Rc::from(opaque_regions)),
         }
     }
 
@@ -98,10 +99,6 @@ impl<T: Texture> TextureBuffer<T> {
         self.scale = scale.into();
     }
 
-    pub fn texture_transform(&self) -> Transform {
-        self.transform
-    }
-
     pub fn set_texture_transform(&mut self, transform: Transform) {
         self.transform = transform;
     }
@@ -113,12 +110,6 @@ impl<T: Texture> TextureBuffer<T> {
             .size()
             .to_f64()
             .to_logical(self.scale, self.transform)
-    }
-}
-
-impl TextureBuffer<GlesTexture> {
-    pub fn is_texture_reference_unique(&mut self) -> bool {
-        self.texture.is_unique_reference()
     }
 }
 
@@ -190,20 +181,36 @@ impl<T: Texture> Element for TextureRenderElement<T> {
     }
 
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        let texture_size = self.buffer.texture.size().to_f64();
-        let src = self.src();
+        let Some(regions) = &self.buffer.opaque_regions else {
+            return OpaqueRegions::default();
+        };
 
-        self.buffer
-            .opaque_regions
+        let src = self.src();
+        let logical_src_size = src
+            .size
+            .to_logical(self.buffer.scale, self.buffer.transform);
+        let dst_scale = if let Some(dst_size) = self.size {
+            if logical_src_size.w > 0. && logical_src_size.h > 0. {
+                Some(dst_size / logical_src_size)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        regions
             .iter()
             .filter_map(|region| {
                 let mut region = region.to_f64().intersection(src)?;
 
                 region.loc -= src.loc;
-                region = region.upscale(texture_size / src.size);
 
-                let logical =
+                let mut logical =
                     region.to_logical(self.buffer.scale, self.buffer.transform, &src.size);
+                if let Some(dst_scale) = dst_scale {
+                    logical = logical.upscale(dst_scale);
+                }
                 Some(logical.to_physical_precise_down(scale))
             })
             .collect()

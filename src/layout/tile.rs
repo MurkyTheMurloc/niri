@@ -82,10 +82,10 @@ pub struct Tile<W: LayoutElement> {
     pub(super) floating_preset_height_idx: Option<usize>,
 
     /// The animation upon opening a window.
-    open_animation: Option<OpenAnimation>,
+    open_animation: Option<Box<OpenAnimation>>,
 
     /// The animation of the window resizing.
-    resize_animation: Option<ResizeAnimation>,
+    resize_animation: Option<Box<ResizeAnimation>>,
 
     /// The animation of a tile visually moving horizontally.
     move_x_animation: Option<MoveAnimation>,
@@ -94,13 +94,13 @@ pub struct Tile<W: LayoutElement> {
     move_y_animation: Option<MoveAnimation>,
 
     /// The animation of the tile's opacity.
-    pub(super) alpha_animation: Option<AlphaAnimation>,
+    pub(super) alpha_animation: Option<Box<AlphaAnimation>>,
 
     /// Offset during the initial interactive move rubberband.
     pub(super) interactive_move_offset: Point<f64, Logical>,
 
     /// Snapshot of the last render for use in the close animation.
-    unmap_snapshot: Option<TileRenderSnapshot>,
+    unmap_snapshot: Option<Box<TileRenderSnapshot>>,
 
     /// Extra damage for clipped surface corner radius changes.
     rounded_corner_damage: RoundedCornerDamage,
@@ -113,11 +113,25 @@ pub struct Tile<W: LayoutElement> {
     /// Scale of the output the tile is on (and rounds its sizes to).
     scale: f64,
 
+    /// Cached layout-relevant window geometry/constraints from the last `update_window` commit,
+    /// used by `ScrollingSpace::update_window` to skip `update_tile_sizes` on steady-state frames.
+    last_committed_layout: Option<CommittedTileLayout>,
+
     /// Clock for driving animations.
     pub(super) clock: Clock,
 
     /// Configurable properties of the layout.
     pub(super) options: Rc<Options>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CommittedTileLayout {
+    tile_size: Size<f64, Logical>,
+    min_size: Size<f64, Logical>,
+    max_size: Size<f64, Logical>,
+    sizing_mode: SizingMode,
+    pending_sizing_mode: SizingMode,
+    border_width: f64,
 }
 
 niri_render_elements! {
@@ -215,6 +229,7 @@ impl<W: LayoutElement> Tile<W> {
             rounded_corner_damage: Default::default(),
             view_size,
             scale,
+            last_committed_layout: None,
             clock,
             options,
         }
@@ -378,7 +393,7 @@ impl<W: LayoutElement> Tile<W> {
                 let expanded_progress = (expanded_from != expanded_to)
                     .then(|| anim.restarted(expanded_from, expanded_to, 0.));
 
-                self.resize_animation = Some(ResizeAnimation {
+                self.resize_animation = Some(Box::new(ResizeAnimation {
                     anim,
                     size_from,
                     snapshot: animate_from,
@@ -386,7 +401,7 @@ impl<W: LayoutElement> Tile<W> {
                     tile_size_from,
                     fullscreen_progress,
                     expanded_progress,
-                });
+                }));
             } else {
                 self.resize_animation = None;
             }
@@ -479,9 +494,15 @@ impl<W: LayoutElement> Tile<W> {
         let animated_tile_size = self.animated_tile_size();
         let expanded_progress = self.expanded_progress();
 
-        let draw_border_with_background = rules
-            .draw_border_with_background
-            .unwrap_or_else(|| !self.window.has_ssd());
+        let border_off = self.border.is_off();
+        let focus_ring_off = self.focus_ring.is_off();
+        let draw_border_with_background = if !border_off || !focus_ring_off {
+            rules
+                .draw_border_with_background
+                .unwrap_or_else(|| !self.window.has_ssd())
+        } else {
+            false
+        };
         let border_width = self.visual_border_width().unwrap_or(0.);
 
         // Do the inverse of tile_size() in order to handle the unfullscreen animation for windows
@@ -577,13 +598,13 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn start_open_animation(&mut self) {
-        self.open_animation = Some(OpenAnimation::new(Animation::new(
+        self.open_animation = Some(Box::new(OpenAnimation::new(Animation::new(
             self.clock.clone(),
             0.,
             1.,
             0.,
             self.options.animations.window_open.anim,
-        )));
+        ))));
     }
 
     pub fn resize_animation(&self) -> Option<&Animation> {
@@ -683,11 +704,11 @@ impl<W: LayoutElement> Tile<W> {
             (from, OffscreenBuffer::default())
         };
 
-        self.alpha_animation = Some(AlphaAnimation {
+        self.alpha_animation = Some(Box::new(AlphaAnimation {
             anim: Animation::new(self.clock.clone(), current, to, 0., config),
             hold_after_done: false,
             offscreen,
-        });
+        }));
     }
 
     pub fn ensure_alpha_animates_to_1(&mut self) {
@@ -1213,7 +1234,9 @@ impl<W: LayoutElement> Tile<W> {
             let geo = Rectangle::new(window_render_loc, window_size);
             let radius = radius.fit_to(window_size.w as f32, window_size.h as f32);
 
-            let clip_shader = ClippedSurfaceRenderElement::shader(ctx.renderer).cloned();
+            let clip_shader = clip_to_geometry
+                .then(|| ClippedSurfaceRenderElement::shader(ctx.renderer).cloned())
+                .flatten();
             let clip = |elem| match elem {
                 LayoutElementRenderElement::Wayland(elem) => {
                     // If we should clip to geometry, render a clipped window.
@@ -1450,8 +1473,12 @@ impl<W: LayoutElement> Tile<W> {
             return;
         }
 
-        self.unmap_snapshot =
-            Some(self.render_snapshot(renderer, xray, xray_has_blocked_out_layers, xray_pos));
+        self.unmap_snapshot = Some(Box::new(self.render_snapshot(
+            renderer,
+            xray,
+            xray_has_blocked_out_layers,
+            xray_pos,
+        )));
     }
 
     fn render_snapshot(
@@ -1533,19 +1560,25 @@ impl<W: LayoutElement> Tile<W> {
             }
         }
 
-        // A bit of a hack to render blocked out as for screencast, but I think it's fine here.
+        // Only render blocked-out contents when the window actually uses block-out-from (and
+        // isn't completely hidden), avoiding a redundant GPU render + texture on every close.
         let mut blocked_out_contents = Vec::new();
-        self.render(
-            RenderCtx {
-                target: RenderTarget::Screencast,
-                renderer,
-                xray: xray.as_deref(),
-            },
-            Point::from((0., 0.)),
-            xray_pos,
-            false,
-            &mut |elem| blocked_out_contents.push(elem),
-        );
+        let block_out_from = self.window.rules().block_out_from;
+        if RenderTarget::Screencast.should_block_out(block_out_from)
+            && !RenderTarget::Screencast.should_hide(block_out_from)
+        {
+            self.render(
+                RenderCtx {
+                    target: RenderTarget::Screencast,
+                    renderer,
+                    xray: xray.as_deref(),
+                },
+                Point::from((0., 0.)),
+                xray_pos,
+                false,
+                &mut |elem| blocked_out_contents.push(elem),
+            );
+        }
 
         // Put everything back to normal.
         if let Some(xray) = &mut xray {
@@ -1570,8 +1603,31 @@ impl<W: LayoutElement> Tile<W> {
         }
     }
 
+    pub fn has_unmap_snapshot(&self) -> bool {
+        self.unmap_snapshot.is_some()
+    }
+
+    /// Returns true if layout-relevant window size, min/max constraints, sizing mode, or border
+    /// width changed since the last commit (or on the first commit), updating the cached snapshot.
+    pub(super) fn check_and_update_committed_layout(&mut self) -> bool {
+        let current = CommittedTileLayout {
+            tile_size: self.tile_size(),
+            min_size: self.min_size_nonfullscreen(),
+            max_size: self.max_size_nonfullscreen(),
+            sizing_mode: self.sizing_mode(),
+            pending_sizing_mode: self.window.pending_sizing_mode(),
+            border_width: self.effective_border_width().unwrap_or(0.),
+        };
+        if self.last_committed_layout == Some(current) {
+            false
+        } else {
+            self.last_committed_layout = Some(current);
+            true
+        }
+    }
+
     pub fn take_unmap_snapshot(&mut self) -> Option<TileRenderSnapshot> {
-        self.unmap_snapshot.take()
+        self.unmap_snapshot.take().map(|s| *s)
     }
 
     pub fn border(&self) -> &FocusRing {

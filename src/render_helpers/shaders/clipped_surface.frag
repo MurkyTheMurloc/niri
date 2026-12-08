@@ -32,24 +32,18 @@ vec4 postprocess(vec4 color);
 void main() {
     vec3 coords_geo = input_to_geo * vec3(v_coords, 1.0);
 
-    // Sample the texture.
-    vec4 color = texture2D(tex, v_coords);
+    vec4 color = vec4(0.0);
+    if (0.0 <= coords_geo.x && coords_geo.x <= 1.0 && 0.0 <= coords_geo.y && coords_geo.y <= 1.0) {
+        float rounding_alpha = niri_rounding_alpha(coords_geo.xy * geo_size, geo_size, corner_radius);
+        if (rounding_alpha > 0.0) {
+            // Sample and postprocess only non-clipped pixels.
+            color = texture2D(tex, v_coords);
 #if defined(NO_ALPHA)
-    color = vec4(color.rgb, 1.0);
+            color = vec4(color.rgb, 1.0);
 #endif
-
-    color = postprocess(color);
-
-    if (coords_geo.x < 0.0 || 1.0 < coords_geo.x || coords_geo.y < 0.0 || 1.0 < coords_geo.y) {
-        // Clip outside geometry.
-        color = vec4(0.0);
-    } else {
-        // Apply corner rounding inside geometry.
-        color = color * niri_rounding_alpha(coords_geo.xy * geo_size, geo_size, corner_radius);
+            color = postprocess(color) * (rounding_alpha * alpha);
+        }
     }
-
-    // Apply final alpha and tint.
-    color = color * alpha;
 
 #if defined(DEBUG_FLAGS)
     if (tint == 1.0)

@@ -81,10 +81,16 @@ impl WlrLayerShellHandler for State {
 
 impl State {
     pub fn layer_shell_handle_commit(&mut self, surface: &WlSurface) -> bool {
-        let mut root_surface = surface.clone();
-        while let Some(parent) = get_parent(&root_surface) {
-            root_surface = parent;
-        }
+        let owned_root;
+        let root_surface = if let Some(mut parent) = get_parent(surface) {
+            while let Some(next) = get_parent(&parent) {
+                parent = next;
+            }
+            owned_root = parent;
+            &owned_root
+        } else {
+            surface
+        };
 
         let output = self
             .niri
@@ -92,7 +98,7 @@ impl State {
             .outputs()
             .find(|o| {
                 let map = layer_map_for_output(o);
-                map.layer_for_surface(&root_surface, WindowSurfaceType::TOPLEVEL)
+                map.layer_for_surface(root_surface, WindowSurfaceType::TOPLEVEL)
                     .is_some()
             })
             .cloned();
@@ -100,7 +106,7 @@ impl State {
             return false;
         };
 
-        if surface != &root_surface {
+        if surface != root_surface {
             // This is an unsync layer-shell subsurface.
             self.niri.queue_redraw(&output);
             return true;
@@ -108,19 +114,30 @@ impl State {
 
         let mut map = layer_map_for_output(&output);
 
+        let prev_non_exclusive_zone = map.non_exclusive_zone();
+        let prev_geo = map
+            .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+            .and_then(|l| map.layer_geometry(l));
+
         // Arrange the layers before sending the initial configure to respect any size the
         // client may have sent.
         map.arrange();
 
+        let new_non_exclusive_zone = map.non_exclusive_zone();
         let layer = map
             .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
             .unwrap();
+        let new_geo = map.layer_geometry(layer);
+
+        let mut needs_output_resize =
+            prev_non_exclusive_zone != new_non_exclusive_zone || prev_geo != new_geo;
 
         if is_mapped(surface) {
             let was_unmapped = self.niri.unmapped_layer_surfaces.remove(surface);
 
             // Resolve rules for newly mapped layer surfaces.
             if was_unmapped {
+                needs_output_resize = true;
                 let config = self.niri.config.borrow();
 
                 let rules = &config.layer_rules;
@@ -152,6 +169,7 @@ impl State {
                 if let Some(mapped) = self.niri.mapped_layer_surfaces.get_mut(layer) {
                     // Check if the layer changed.
                     if mapped.take_recompute_rules_on_commit() {
+                        needs_output_resize = true;
                         let config = self.niri.config.borrow();
                         if mapped
                             .recompute_layer_rules(&config.layer_rules, self.niri.is_at_startup)
@@ -196,6 +214,7 @@ impl State {
         } else {
             // The surface is unmapped.
             if self.niri.mapped_layer_surfaces.remove(layer).is_some() {
+                needs_output_resize = true;
                 // A mapped surface got unmapped via a null commit. Now it needs to do a new
                 // initial commit again.
                 self.niri.unmapped_layer_surfaces.insert(surface.clone());
@@ -227,8 +246,14 @@ impl State {
 
         drop(map);
 
-        // This will call queue_redraw() inside.
-        self.niri.output_resized(&output);
+        // Only run full `output_resized` when exclusive zone, layer geometry, mapping state,
+        // or layer rules actually changed. Steady-state frames (bars, animated wallpapers)
+        // only need a redraw of the output.
+        if needs_output_resize {
+            self.niri.output_resized(&output);
+        } else {
+            self.niri.queue_redraw(&output);
+        }
 
         true
     }

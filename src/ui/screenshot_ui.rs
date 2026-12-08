@@ -183,6 +183,10 @@ impl ScreenshotUi {
             selection.1.loc + selection.1.size - Size::from((1, 1)),
         );
 
+        type HelpPanelPair = (TextureBuffer<GlesTexture>, TextureBuffer<GlesTexture>);
+        let mut panel_cache: HashMap<ordered_float::NotNan<f64>, Option<HelpPanelPair>> =
+            HashMap::new();
+
         let output_data = screenshots
             .into_iter()
             .map(|(output, screenshot)| {
@@ -202,14 +206,20 @@ impl ScreenshotUi {
                 ];
                 let locations = [Default::default(); 8];
 
-                let mut render_panel_ = |text| {
-                    render_panel(renderer, scale, text)
-                        .map_err(|err| warn!("error rendering help panel: {err:?}"))
-                        .ok()
-                };
-                let panel_show = render_panel_(TEXT_SHOW_P);
-                let panel_hide = render_panel_(TEXT_HIDE_P);
-                let panel = Option::zip(panel_show, panel_hide);
+                let scale_key = ordered_float::NotNan::new(scale).unwrap();
+                let panel = panel_cache
+                    .entry(scale_key)
+                    .or_insert_with(|| {
+                        let mut render_panel_ = |text| {
+                            render_panel(renderer, scale, text)
+                                .map_err(|err| warn!("error rendering help panel: {err:?}"))
+                                .ok()
+                        };
+                        let panel_show = render_panel_(TEXT_SHOW_P);
+                        let panel_hide = render_panel_(TEXT_HIDE_P);
+                        Option::zip(panel_show, panel_hide)
+                    })
+                    .clone();
 
                 let data = OutputData {
                     size,

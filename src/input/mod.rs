@@ -127,16 +127,8 @@ impl<D: SeatHandler + TabletSeatHandler> AnyStartData<D> {
         }
     }
 
-    pub fn is_pointer(&self) -> bool {
-        matches!(self, Self::Pointer(_))
-    }
-
     pub fn is_touch(&self) -> bool {
         matches!(self, Self::Touch(_))
-    }
-
-    pub fn is_tablet_tool(&self) -> bool {
-        matches!(self, Self::TabletTool(_))
     }
 }
 
@@ -179,8 +171,19 @@ impl State {
     {
         let _span = tracy_client::span!("process_input_event");
 
-        // Make sure some logic like workspace clean-up has a chance to run before doing actions.
-        self.niri.advance_animations();
+        // Make sure some logic like workspace clean-up has a chance to run before doing actions,
+        // but skip redundant full-layout animation walks for high-rate pointer motion events
+        // (animations are still advanced at the end of the dispatch in refresh_and_flush_clients).
+        let is_pointer_motion = matches!(
+            event,
+            InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. }
+        );
+        if !is_pointer_motion {
+            self.niri.pointer_contents_updated_this_iteration = false;
+            self.niri.advance_animations();
+        } else if self.niri.layout.are_animations_ongoing(None) {
+            self.niri.advance_animations();
+        }
 
         if self.niri.monitors_active {
             // Notify the idle-notifier of activity.
@@ -538,6 +541,7 @@ impl State {
         // We can't use smithay's `input` here because we want to forward _and_ handle
         // events for modifier keys. This lets us do things like bind Control_L to an
         // action without confusing applications about its state.
+        self.niri.keyboard_layout_dirty = true;
         let keyboard = self.niri.seat.get_keyboard().unwrap();
         let Some((result, mods_changed)) = keyboard.input_intercept(
             source,
@@ -1278,6 +1282,7 @@ impl State {
                 }
             }
             Action::SwitchLayout(action) => {
+                self.niri.keyboard_layout_dirty = true;
                 let keyboard = &self.niri.seat.get_keyboard().unwrap();
                 keyboard.with_xkb_state(self, |mut state| match action {
                     LayoutSwitchTarget::Next => state.cycle_next_layout(),
@@ -3136,6 +3141,7 @@ impl State {
 
         pointer.frame(self);
 
+        let mut hot_corner_toggled = false;
         // contents_under() will return no surface when the hot corner should trigger, so
         // pointer.motion() will set the current focus to None.
         if under.hot_corner && pointer.current_focus().is_none() {
@@ -3145,6 +3151,7 @@ impl State {
                     .unwrap_or(true)
             {
                 self.niri.layout.toggle_overview();
+                hot_corner_toggled = true;
             }
             self.niri.pointer_inside_hot_corner = true;
         }
@@ -3163,13 +3170,21 @@ impl State {
             }
         }
 
+        // Avoid redundant `contents_under(new_pos)` immediately afterwards in `State::refresh()`.
+        if !hot_corner_toggled
+            && !is_dnd_grab
+            && self.niri.pointer_visibility == PointerVisibility::Visible
+        {
+            self.niri.pointer_contents_updated_this_iteration = true;
+        }
+
         // Notify a11y.
         #[cfg(feature = "dbus")]
         self.a11y_notify_pointer_motion();
 
-        // Redraw to update the cursor position.
-        // FIXME: redraw only outputs overlapping the cursor.
-        self.niri.queue_redraw_all();
+        // Redraw only outputs overlapping the old or new cursor region (avoids waking unrelated
+        // monitors on multi-monitor setups at 1000 Hz pointer rates).
+        self.niri.queue_redraw_for_pointer(pos, new_pos);
     }
 
     fn on_pointer_motion_absolute<I: InputBackend>(
@@ -3191,6 +3206,7 @@ impl State {
         let serial = SERIAL_COUNTER.next_serial();
 
         let pointer = self.niri.seat.get_pointer().unwrap();
+        let prev_pos = pointer.current_location();
 
         if let Some(output) = self.niri.screenshot_ui.selection_output() {
             let geom = self.niri.global_space.output_geometry(output).unwrap();
@@ -3230,6 +3246,7 @@ impl State {
 
         pointer.frame(self);
 
+        let mut hot_corner_toggled = false;
         // contents_under() will return no surface when the hot corner should trigger, so
         // pointer.motion() will set the current focus to None.
         if under.hot_corner && pointer.current_focus().is_none() {
@@ -3239,6 +3256,7 @@ impl State {
                     .unwrap_or(true)
             {
                 self.niri.layout.toggle_overview();
+                hot_corner_toggled = true;
             }
             self.niri.pointer_inside_hot_corner = true;
         }
@@ -3262,13 +3280,17 @@ impl State {
             }
         }
 
+        if !hot_corner_toggled && !is_dnd_grab {
+            self.niri.pointer_contents_updated_this_iteration = true;
+        }
+
         // Notify a11y.
         #[cfg(feature = "dbus")]
         self.a11y_notify_pointer_motion();
 
-        // Redraw to update the cursor position.
-        // FIXME: redraw only outputs overlapping the cursor.
-        self.niri.queue_redraw_all();
+        // Redraw only outputs overlapping the old or new cursor region (avoids waking unrelated
+        // monitors on multi-monitor setups at 1000 Hz pointer rates).
+        self.niri.queue_redraw_for_pointer(prev_pos, pos);
     }
 
     fn find_pointer_bind(
@@ -3673,10 +3695,11 @@ impl State {
         //
         // Recompute rather than using self.niri.pointer_contents in order to take into account
         // making the pointer visible and unsetting the tablet cursor location.
-        let should_handle_in_overview = self
-            .niri
-            .contents_under(pointer.current_location())
-            .overview;
+        let should_handle_in_overview = self.niri.layout.is_overview_open()
+            && self
+                .niri
+                .contents_under(pointer.current_location())
+                .overview;
 
         let is_mru_open = self.niri.window_mru_ui.is_open();
 
@@ -4099,6 +4122,7 @@ impl State {
             }
         }
 
+        let prev_tablet_pos = self.niri.tablet_cursor_location.unwrap_or(pos);
         let under = self.niri.contents_under(pos);
 
         let tablet_seat = self.niri.seat.tablet_seat();
@@ -4147,9 +4171,8 @@ impl State {
             self.niri.tablet_cursor_location = Some(pos);
         }
 
-        // Redraw to update the cursor position.
-        // FIXME: redraw only outputs overlapping the cursor.
-        self.niri.queue_redraw_all();
+        // Redraw only outputs overlapping the old or new stylus cursor position.
+        self.niri.queue_redraw_for_pointer(prev_tablet_pos, pos);
     }
 
     fn on_tablet_tool_tip<I: InputBackend>(&mut self, event: I::TabletToolTipEvent)
@@ -5949,8 +5972,27 @@ pub fn apply_libinput_settings(
     }
 }
 
-pub fn mods_with_binds(mod_key: ModKey, binds: &Binds, triggers: &[Trigger]) -> HashSet<Modifiers> {
-    let mut rv = HashSet::new();
+/// Compact 256-bit stack bitset for `Modifiers` (which is a `u8` bitflags type).
+/// Replaces heap-allocated `HashSet<Modifiers>` with zero-allocation branchless O(1) lookups.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ModifiersSet([u64; 4]);
+
+impl ModifiersSet {
+    #[inline]
+    pub fn insert(&mut self, mods: Modifiers) {
+        let bits = mods.bits();
+        self.0[(bits >> 6) as usize] |= 1u64 << (bits & 63);
+    }
+
+    #[inline]
+    pub fn contains(&self, mods: &Modifiers) -> bool {
+        let bits = mods.bits();
+        (self.0[(bits >> 6) as usize] & (1u64 << (bits & 63))) != 0
+    }
+}
+
+pub fn mods_with_binds(mod_key: ModKey, binds: &Binds, triggers: &[Trigger]) -> ModifiersSet {
+    let mut rv = ModifiersSet::default();
     for bind in &binds.0 {
         if !triggers.contains(&bind.key.trigger) {
             continue;
@@ -5968,7 +6010,7 @@ pub fn mods_with_binds(mod_key: ModKey, binds: &Binds, triggers: &[Trigger]) -> 
     rv
 }
 
-pub fn mods_with_mouse_binds(mod_key: ModKey, binds: &Binds) -> HashSet<Modifiers> {
+pub fn mods_with_mouse_binds(mod_key: ModKey, binds: &Binds) -> ModifiersSet {
     mods_with_binds(
         mod_key,
         binds,
@@ -5982,7 +6024,7 @@ pub fn mods_with_mouse_binds(mod_key: ModKey, binds: &Binds) -> HashSet<Modifier
     )
 }
 
-pub fn mods_with_horizontal_wheel_binds(mod_key: ModKey, binds: &Binds) -> HashSet<Modifiers> {
+pub fn mods_with_horizontal_wheel_binds(mod_key: ModKey, binds: &Binds) -> ModifiersSet {
     mods_with_binds(
         mod_key,
         binds,
@@ -5990,7 +6032,7 @@ pub fn mods_with_horizontal_wheel_binds(mod_key: ModKey, binds: &Binds) -> HashS
     )
 }
 
-pub fn mods_with_vertical_wheel_binds(mod_key: ModKey, binds: &Binds) -> HashSet<Modifiers> {
+pub fn mods_with_vertical_wheel_binds(mod_key: ModKey, binds: &Binds) -> ModifiersSet {
     mods_with_binds(
         mod_key,
         binds,
@@ -5998,7 +6040,7 @@ pub fn mods_with_vertical_wheel_binds(mod_key: ModKey, binds: &Binds) -> HashSet
     )
 }
 
-pub fn mods_with_finger_scroll_binds(mod_key: ModKey, binds: &Binds) -> HashSet<Modifiers> {
+pub fn mods_with_finger_scroll_binds(mod_key: ModKey, binds: &Binds) -> ModifiersSet {
     mods_with_binds(
         mod_key,
         binds,
@@ -6011,7 +6053,7 @@ pub fn mods_with_finger_scroll_binds(mod_key: ModKey, binds: &Binds) -> HashSet<
     )
 }
 
-pub fn mods_with_tablet_stylus_binds(mod_key: ModKey, binds: &Binds) -> HashSet<Modifiers> {
+pub fn mods_with_tablet_stylus_binds(mod_key: ModKey, binds: &Binds) -> ModifiersSet {
     mods_with_binds(
         mod_key,
         binds,

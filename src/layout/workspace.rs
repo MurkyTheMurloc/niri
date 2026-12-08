@@ -108,7 +108,7 @@ pub struct Workspace<W: LayoutElement> {
     pub(super) name: Option<String>,
 
     /// Layout config overrides for this workspace.
-    layout_config: Option<niri_config::LayoutPart>,
+    layout_config: Option<Box<niri_config::LayoutPart>>,
 
     /// Unique ID of this workspace.
     id: WorkspaceId,
@@ -227,12 +227,14 @@ impl<W: LayoutElement> Workspace<W> {
             Self::normalize_original_outputs(&mut original_outputs, &output);
         }
 
-        let layout_config = config.as_mut().and_then(|c| c.layout.take().map(|x| x.0));
+        let layout_config = config
+            .as_mut()
+            .and_then(|c| c.layout.take().map(|x| Box::new(x.0)));
 
         let scale = output.current_scale();
         let options = Rc::new(
             Options::clone(&base_options)
-                .with_merged_layout(layout_config.as_ref())
+                .with_merged_layout(layout_config.as_deref())
                 .adjusted_for_scale(scale.fractional_scale()),
         );
 
@@ -289,12 +291,14 @@ impl<W: LayoutElement> Workspace<W> {
             .map(|c| c.open_on_output.iter().cloned().map(OutputId).collect())
             .unwrap_or_default();
 
-        let layout_config = config.as_mut().and_then(|c| c.layout.take().map(|x| x.0));
+        let layout_config = config
+            .as_mut()
+            .and_then(|c| c.layout.take().map(|x| Box::new(x.0)));
 
         let scale = smithay::output::Scale::Integer(1);
         let options = Rc::new(
             Options::clone(&base_options)
-                .with_merged_layout(layout_config.as_ref())
+                .with_merged_layout(layout_config.as_deref())
                 .adjusted_for_scale(scale.fractional_scale()),
         );
 
@@ -404,7 +408,7 @@ impl<W: LayoutElement> Workspace<W> {
         let scale = self.scale.fractional_scale();
         let options = Rc::new(
             Options::clone(&base_options)
-                .with_merged_layout(self.layout_config.as_ref())
+                .with_merged_layout(self.layout_config.as_deref())
                 .adjusted_for_scale(scale),
         );
 
@@ -434,11 +438,11 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn update_layout_config(&mut self, layout_config: Option<niri_config::LayoutPart>) {
-        if self.layout_config == layout_config {
+        if self.layout_config.as_deref() == layout_config.as_ref() {
             return;
         }
 
-        self.layout_config = layout_config;
+        self.layout_config = layout_config.map(Box::new);
         self.update_config(self.base_options.clone());
     }
 
@@ -483,6 +487,19 @@ impl<W: LayoutElement> Workspace<W> {
         self.original_outputs
             .iter()
             .find_map(|id| outputs.clone().position(|output| id.matches(output)))
+    }
+
+    pub fn has_floating_moving_between_workspaces(&self) -> bool {
+        self.floating.has_moving_between_workspaces()
+    }
+
+    pub fn has_scrolling_moving_between_workspaces(&self) -> bool {
+        self.scrolling.has_moving_between_workspaces()
+    }
+
+    pub fn has_moving_between_workspaces(&self) -> bool {
+        self.floating.has_moving_between_workspaces()
+            || self.scrolling.has_moving_between_workspaces()
     }
 
     pub fn active_window(&self) -> Option<&W> {
@@ -2023,7 +2040,7 @@ impl<W: LayoutElement> Workspace<W> {
     }
 
     pub fn layout_config(&self) -> Option<&niri_config::LayoutPart> {
-        self.layout_config.as_ref()
+        self.layout_config.as_deref()
     }
 
     pub fn scrolling(&self) -> &ScrollingSpace<W> {
@@ -2047,7 +2064,7 @@ impl<W: LayoutElement> Workspace<W> {
         assert!(scale.is_finite());
 
         let options = Options::clone(&self.base_options)
-            .with_merged_layout(self.layout_config.as_ref())
+            .with_merged_layout(self.layout_config.as_deref())
             .adjusted_for_scale(scale);
         assert_eq!(
             &*self.options, &options,

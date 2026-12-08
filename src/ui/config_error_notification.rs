@@ -121,6 +121,7 @@ impl ConfigErrorNotification {
             State::Hiding(anim) => {
                 if anim.is_clamped_done() {
                     self.state = State::Hidden;
+                    self.buffers.borrow_mut().clear();
                 }
             }
         }
@@ -186,9 +187,10 @@ fn render(
     let mut text = error_text(true);
     let mut border_color = (1., 0.3, 0.3);
     if let Some(path) = created_path {
+        let escaped_path = pango::glib::markup_escape_text(&format!("{path:?}"));
         text = format!(
             "Created a default config file at \
-             <span face='monospace' bgcolor='#000000'>{path:?}</span>",
+             <span face='monospace' bgcolor='#000000'>{escaped_path}</span>",
         );
         border_color = (0.5, 1., 0.5);
     };

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use anyhow::Context as _;
@@ -135,11 +134,12 @@ impl ClosingWindow {
             } else {
                 (None, Point::default())
             };
-        // Both block-out targets include screencasts.
-        let blocked_out_buffer = (!RenderTarget::Screencast.should_hide(snapshot.block_out_from))
-            .then(|| render_to_texture(snapshot.blocked_out_contents))
-            .transpose()
-            .context("error rendering blocked-out contents")?;
+        // Only render blocked-out texture when block-out-from actually applies (and doesn't hide).
+        let blocked_out_buffer = (RenderTarget::Screencast.should_block_out(snapshot.block_out_from)
+            && !RenderTarget::Screencast.should_hide(snapshot.block_out_from))
+        .then(|| render_to_texture(snapshot.blocked_out_contents))
+        .transpose()
+        .context("error rendering blocked-out contents")?;
 
         Ok(Self {
             buffer,
@@ -263,7 +263,7 @@ impl ClosingWindow {
                     Uniform::new("niri_clamped_progress", clamped_progress as f32),
                     Uniform::new("niri_random_seed", self.random_seed),
                 ]),
-                HashMap::from([(String::from("niri_tex"), buffer.texture().clone())]),
+                Some(Rc::from([("niri_tex", buffer.texture().clone())])),
                 Kind::Unspecified,
             )
             .with_location(Point::from((0., 0.)));

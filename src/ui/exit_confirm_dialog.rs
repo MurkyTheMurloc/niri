@@ -9,6 +9,8 @@ use pangocairo::cairo::{self, ImageSurface};
 use pangocairo::pango::{Alignment, FontDescription};
 use smithay::backend::renderer::element::utils::RescaleRenderElement;
 use smithay::backend::renderer::element::Kind;
+use smithay::backend::renderer::gles::GlesTexture;
+use smithay::backend::renderer::{ContextId, Renderer as _};
 use smithay::output::Output;
 use smithay::reexports::gbm::Format as Fourcc;
 use smithay::utils::{Point, Transform};
@@ -28,9 +30,12 @@ const FONT: &str = "sans 14px";
 const BORDER: i32 = 8;
 const BACKDROP_COLOR: [f32; 4] = [0., 0., 0., 0.4];
 
+type TextureCache = HashMap<(ContextId<GlesTexture>, NotNan<f64>), TextureBuffer<GlesTexture>>;
+
 pub struct ExitConfirmDialog {
     state: State,
     buffers: RefCell<HashMap<NotNan<f64>, Option<MemoryBuffer>>>,
+    textures: RefCell<TextureCache>,
 
     clock: Clock,
     config: Rc<RefCell<Config>>,
@@ -56,25 +61,28 @@ enum State {
 
 impl ExitConfirmDialog {
     pub fn new(clock: Clock, config: Rc<RefCell<Config>>) -> Self {
-        let buffer = match render(1.) {
-            Ok(x) => Some(x),
-            Err(err) => {
-                warn!("error creating the exit confirm dialog: {err:?}");
-                None
-            }
-        };
-
+        // Defer Pango/Cairo/Fontconfig rendering until the dialog is actually shown so startup
+        // and idle RSS do not pay for font subsystem initialization when unused.
         Self {
             state: State::Hidden,
-            buffers: RefCell::new(HashMap::from([(NotNan::new(1.).unwrap(), buffer)])),
+            buffers: RefCell::new(HashMap::new()),
+            textures: RefCell::new(HashMap::new()),
             clock,
             config,
         }
     }
 
     pub fn can_show(&self) -> bool {
-        let buffers = self.buffers.borrow();
-        let fallback = &buffers[&NotNan::new(1.).unwrap()];
+        let mut buffers = self.buffers.borrow_mut();
+        let fallback = buffers.entry(NotNan::new(1.).unwrap()).or_insert_with(|| {
+            match render(1.) {
+                Ok(x) => Some(x),
+                Err(err) => {
+                    warn!("error creating the exit confirm dialog: {err:?}");
+                    None
+                }
+            }
+        });
         fallback.is_some()
     }
 
@@ -137,6 +145,8 @@ impl ExitConfirmDialog {
             State::Hiding(anim) => {
                 if anim.is_clamped_done() {
                     self.state = State::Hidden;
+                    self.buffers.borrow_mut().clear();
+                    self.textures.borrow_mut().clear();
                 }
             }
         }
@@ -166,20 +176,33 @@ impl ExitConfirmDialog {
         let output_size = output_size(output);
 
         let mut buffers = self.buffers.borrow_mut();
-        let Some(fallback) = buffers[&NotNan::new(1.).unwrap()].clone() else {
+        let Some(fallback) = buffers
+            .entry(NotNan::new(1.).unwrap())
+            .or_insert_with(|| render(1.).ok())
+            .clone()
+        else {
             error!("exit confirm dialog opened without fallback buffer");
             return;
         };
 
+        let scale_key = NotNan::new(scale).unwrap();
         let buffer = buffers
-            .entry(NotNan::new(scale).unwrap())
+            .entry(scale_key)
             .or_insert_with(|| render(scale).ok());
         let buffer = buffer.as_ref().unwrap_or(&fallback);
 
         let size = buffer.logical_size();
-        let Ok(buffer) = TextureBuffer::from_memory_buffer(renderer.as_gles_renderer(), buffer)
-        else {
-            return;
+        let gles = renderer.as_gles_renderer();
+        let ctx_id = gles.context_id();
+        let mut textures = self.textures.borrow_mut();
+        let tex_buffer = if let Some(cached) = textures.get(&(ctx_id.clone(), scale_key)) {
+            cached.clone()
+        } else {
+            let Ok(uploaded) = TextureBuffer::from_memory_buffer(gles, buffer) else {
+                return;
+            };
+            textures.insert((ctx_id, scale_key), uploaded.clone());
+            uploaded
         };
 
         let location = (output_size.to_point() - size.to_point()).downscale(2.);
@@ -188,7 +211,7 @@ impl ExitConfirmDialog {
         location.y = f64::max(0., location.y);
 
         let elem = TextureRenderElement::from_texture_buffer(
-            buffer,
+            tex_buffer,
             location,
             clamped_value as f32,
             None,

@@ -28,6 +28,12 @@ pub struct Xray {
     pub backdrop: [Rc<RefCell<EffectBuffer>>; RenderTarget::COUNT],
     pub backdrop_color: Color32F,
     pub workspaces: Vec<(Rectangle<f64, Logical>, Color32F)>,
+    /// Whether any `Layer::Background` surface has `block_out_from` set.
+    /// When false, Screencast and ScreenCapture reuse `RenderTarget::Output`'s buffers directly.
+    pub has_blocked_out_layers: bool,
+    /// Whether any `Layer::Background` surface exists for non-backdrop / backdrop respectively.
+    pub has_background_layers: bool,
+    pub has_backdrop_layers: bool,
 }
 
 /// Position for drawing xray background.
@@ -90,6 +96,18 @@ impl Xray {
             backdrop: array::from_fn(|_| Rc::new(RefCell::new(EffectBuffer::new()))),
             backdrop_color: Color32F::TRANSPARENT,
             workspaces: Vec::new(),
+            has_blocked_out_layers: false,
+            has_background_layers: false,
+            has_backdrop_layers: false,
+        }
+    }
+
+    #[inline]
+    pub fn target_index(&self, target: RenderTarget) -> usize {
+        if self.has_blocked_out_layers {
+            target as usize
+        } else {
+            RenderTarget::Output as usize
         }
     }
 
@@ -117,15 +135,19 @@ impl Xray {
 
         let geo_in_backdrop = Rectangle::new(pos_in_backdrop, params.geometry.size.upscale(zoom));
 
-        let mut backdrop = self.backdrop[ctx.target as usize].borrow_mut();
+        let target_idx = self.target_index(ctx.target);
+
+        let mut backdrop = self.backdrop[target_idx].borrow_mut();
         let backdrop_geo = Rectangle::from_size(backdrop.logical_size());
         let intersection_with_backdrop = backdrop_geo.intersection(geo_in_backdrop);
 
         let mut skip_backdrop = intersection_with_backdrop.is_none();
 
-        let mut background = self.background[ctx.target as usize].borrow_mut();
+        let mut background = self.background[target_idx].borrow_mut();
+        let skip_background = background.is_empty()
+            && self.workspaces.iter().all(|(_, bg)| bg.a() == 0.);
         let prev = background.commit();
-        if background.prepare(ctx.renderer, blur) {
+        if !skip_background && background.prepare(ctx.renderer, blur) {
             if background.commit() != prev {
                 trace!("background damaged");
             }
@@ -187,7 +209,7 @@ impl Xray {
                 geometry.loc += params.geometry.loc;
 
                 let elem = XrayElement {
-                    buffer: self.background[ctx.target as usize].clone(),
+                    buffer: self.background[target_idx].clone(),
                     id: background.id().clone(),
                     geometry,
                     src,
@@ -206,8 +228,8 @@ impl Xray {
             }
         }
 
-        // If the backdrop is fully covered by opaque background, we can skip it.
-        if skip_backdrop {
+        // If the backdrop is fully covered by opaque background, or has neither layers nor color, skip it.
+        if skip_backdrop || (backdrop.is_empty() && self.backdrop_color.a() == 0.) {
             return;
         }
 
@@ -237,7 +259,7 @@ impl Xray {
                 * Mat3::from_translation(-clip_pos_in_backdrop / buf_size);
 
             let elem = XrayElement {
-                buffer: self.backdrop[ctx.target as usize].clone(),
+                buffer: self.backdrop[target_idx].clone(),
                 id: backdrop.id().clone(),
                 geometry: params.geometry,
                 src,
@@ -288,10 +310,43 @@ impl Element for XrayElement {
         self.geometry.to_physical_precise_round(scale)
     }
 
-    fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        // FIXME: if bg_color alpha is 1 then compute opaque regions here taking corners into
-        // account
-        OpaqueRegions::default()
+    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        if self.bg_color.a() < 1. {
+            return OpaqueRegions::default();
+        }
+
+        let elem_geo = self.geometry(scale);
+        let full = Rectangle::from_size(elem_geo.size);
+        let base_opaque: Vec<Rectangle<i32, Physical>> =
+            if self.corner_radius == CornerRadius::default() {
+                vec![full]
+            } else {
+                // Subtract the 4 rounded corner squares from the element geometry.
+                let tl = f64::from(self.corner_radius.top_left);
+                let tr = f64::from(self.corner_radius.top_right);
+                let br = f64::from(self.corner_radius.bottom_right);
+                let bl = f64::from(self.corner_radius.bottom_left);
+                let geo = self.geometry;
+                let corners = [
+                    Rectangle::new(Point::from((0., 0.)), Size::from((tl, tl))),
+                    Rectangle::new(Point::from((geo.size.w - tr, 0.)), Size::from((tr, tr))),
+                    Rectangle::new(
+                        Point::from((geo.size.w - br, geo.size.h - br)),
+                        Size::from((br, br)),
+                    ),
+                    Rectangle::new(Point::from((0., geo.size.h - bl)), Size::from((bl, bl))),
+                ]
+                .map(|r| r.to_physical_precise_up(scale));
+                full.subtract_rects(corners)
+            };
+
+        if let Some(subregion) = &self.subregion {
+            let mut filtered = Vec::new();
+            subregion.filter_damage(self.geometry, elem_geo, &base_opaque, &mut filtered);
+            OpaqueRegions::from_slice(&filtered)
+        } else {
+            OpaqueRegions::from_slice(&base_opaque)
+        }
     }
 }
 
@@ -302,7 +357,7 @@ impl RenderElement<GlesRenderer> for XrayElement {
         src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
-        _opaque_regions: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
         _cache: Option<&UserDataMap>,
     ) -> Result<(), GlesError> {
         let mut buffer = self.buffer.borrow_mut();
@@ -314,9 +369,7 @@ impl RenderElement<GlesRenderer> for XrayElement {
             }
         };
 
-        // FIXME: avoid reallocating a fresh Vec here somehow.
-        let mut filtered_damage = Vec::new();
-        let damage = if let Some(subregion) = &self.subregion {
+        let (damage, opaque_regions) = if let Some(subregion) = &self.subregion {
             let src_to_geo = self.geometry.size / self.src.size;
 
             // Compute crop in geometry coordinates.
@@ -328,14 +381,25 @@ impl RenderElement<GlesRenderer> for XrayElement {
             // Then convert to subregion coordinates.
             crop.loc += self.geometry.loc;
 
-            subregion.filter_damage(crop, dst, damage, &mut filtered_damage);
+            let EffectBuffer {
+                subregion_damage,
+                subregion_opaque,
+                ..
+            } = &mut *buffer;
+            subregion_damage.clear();
+            subregion.filter_damage(crop, dst, damage, subregion_damage);
 
-            if filtered_damage.is_empty() {
+            if subregion_damage.is_empty() {
                 return Ok(());
             }
-            &filtered_damage[..]
+
+            subregion_opaque.clear();
+            if !opaque_regions.is_empty() {
+                subregion.filter_damage(crop, dst, opaque_regions, subregion_opaque);
+            }
+            (&subregion_damage[..], &subregion_opaque[..])
         } else {
-            damage
+            (damage, opaque_regions)
         };
 
         let uniforms = self.program.is_some().then(|| self.compute_uniforms());
@@ -346,8 +410,7 @@ impl RenderElement<GlesRenderer> for XrayElement {
             src,
             dst,
             damage,
-            // FIXME: opaque regions need to be filtered like damage.
-            &[],
+            opaque_regions,
             Transform::Normal,
             1.,
             self.program.as_ref(),

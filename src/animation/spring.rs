@@ -114,27 +114,101 @@ impl Spring {
             return Some(Duration::MAX);
         }
 
-        if (self.to - self.from).abs() <= f64::EPSILON {
+        let delta = self.to - self.from;
+        if delta.abs() <= f64::EPSILON {
             return Some(Duration::ZERO);
+        }
+
+        let omega0 = (self.params.stiffness / self.params.mass).sqrt();
+        let x0 = -delta;
+        let v0 = self.initial_velocity;
+        let increasing = delta > 0.;
+        let eps = self.params.epsilon;
+
+        // Precompute regime parameters once instead of recomputing sqrt/divisions up to 3000 times.
+        let mode = if (beta - omega0).abs() <= f64::from(f32::EPSILON) {
+            // Critically damped.
+            0u8
+        } else if beta < omega0 {
+            // Underdamped.
+            1u8
+        } else {
+            // Overdamped.
+            2u8
+        };
+
+        let omega1 = if mode == 1 {
+            ((omega0 * omega0) - (beta * beta)).sqrt()
+        } else {
+            0.
+        };
+        let omega2 = if mode == 2 {
+            ((beta * beta) - (omega0 * omega0)).sqrt()
+        } else {
+            0.
+        };
+        let c2 = match mode {
+            0 => beta * x0 + v0,
+            1 => (beta * x0 + v0) / omega1,
+            _ => (beta * x0 + v0) / omega2,
+        };
+
+        let eval = |t: f64| -> f64 {
+            let envelope = (-beta * t).exp();
+            match mode {
+                0 => self.to + envelope * (x0 + c2 * t),
+                1 => {
+                    let (sin, cos) = (omega1 * t).sin_cos();
+                    self.to + envelope * (x0 * cos + c2 * sin)
+                }
+                _ => self.to + envelope * (x0 * (omega2 * t).cosh() + c2 * (omega2 * t).sinh()),
+            }
+        };
+
+        let reached = |y: f64| -> bool {
+            if increasing {
+                self.to - y <= eps
+            } else {
+                y - self.to <= eps
+            }
+        };
+
+        // Fast-path for underdamped springs: find the exact first zero-crossing of (y - to)
+        // analytically in O(1), then refine backwards to the first millisecond reaching epsilon.
+        if mode == 1 {
+            let mut t_cross = (-x0).atan2(c2) / omega1;
+            if t_cross <= 0. {
+                t_cross += std::f64::consts::PI / omega1;
+            }
+            if t_cross.is_finite() && t_cross > 0. {
+                let hi_ms = ((t_cross * 1000.).ceil() as u64).min(3001) as u16;
+                if (1..=3000).contains(&hi_ms) && reached(eval(f64::from(hi_ms) / 1000.)) {
+                    // Binary search for the exact earliest millisecond in [1, hi_ms] where
+                    // the curve first enters the epsilon band.
+                    let mut lo = 1u16;
+                    let mut hi = hi_ms;
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if reached(eval(f64::from(mid) / 1000.)) {
+                            hi = mid;
+                        } else {
+                            lo = mid + 1;
+                        }
+                    }
+                    return Some(Duration::from_millis(u64::from(lo)));
+                }
+            }
         }
 
         // The first frame is not that important and we avoid finding the trivial 0 for in-place
         // animations.
-        let mut i = 1u16;
-        let mut y = self.oscillate(f64::from(i) / 1000.);
-
-        while (self.to - self.from > f64::EPSILON && self.to - y > self.params.epsilon)
-            || (self.from - self.to > f64::EPSILON && y - self.to > self.params.epsilon)
-        {
-            if i > 3000 {
-                return None;
+        for i in 1u16..=3000 {
+            if reached(eval(f64::from(i) / 1000.)) {
+                return Some(Duration::from_millis(u64::from(i)));
             }
-
-            i += 1;
-            y = self.oscillate(f64::from(i) / 1000.);
         }
 
-        Some(Duration::from_millis(u64::from(i)))
+        None
     }
 
     /// Returns the spring position at a given time in seconds.
@@ -162,10 +236,9 @@ impl Spring {
         } else if beta < omega0 {
             // Underdamped.
             let omega1 = ((omega0 * omega0) - (beta * beta)).sqrt();
+            let (sin, cos) = (omega1 * t).sin_cos();
 
-            self.to
-                + envelope
-                    * (x0 * (omega1 * t).cos() + ((beta * x0 + v0) / omega1) * (omega1 * t).sin())
+            self.to + envelope * (x0 * cos + ((beta * x0 + v0) / omega1) * sin)
         } else {
             // Overdamped.
             let omega2 = ((beta * beta) - (omega0 * omega0)).sqrt();
@@ -205,5 +278,42 @@ mod tests {
         let _ = spring.duration();
         let _ = spring.clamped_duration();
         let _ = spring.value_at(Duration::ZERO);
+    }
+
+    #[test]
+    fn underdamped_clamped_duration_matches_linear_scan() {
+        for &(damping_ratio, stiffness, from, to, v0) in &[
+            (0.6, 800., 0., 1., 0.),
+            (0.8, 1000., 1., 0., 0.),
+            (0.5, 600., 0., 500., 200.),
+            (0.5, 600., 0., 500., -200.),
+            (1.0, 800., 0., 1., 0.),
+            (1.2, 800., 0., 1., 0.),
+        ] {
+            let spring = Spring {
+                from,
+                to,
+                initial_velocity: v0,
+                params: SpringParams::new(damping_ratio, stiffness, 0.0001),
+            };
+            let fast = spring.clamped_duration();
+            let mut linear = None;
+            for i in 1u16..=3000 {
+                let y = spring.oscillate(f64::from(i) / 1000.);
+                let done = if to > from {
+                    to - y <= spring.params.epsilon
+                } else {
+                    y - to <= spring.params.epsilon
+                };
+                if done {
+                    linear = Some(Duration::from_millis(u64::from(i)));
+                    break;
+                }
+            }
+            assert_eq!(
+                fast, linear,
+                "mismatch for damping_ratio={damping_ratio}, stiffness={stiffness}, from={from}, to={to}, v0={v0}"
+            );
+        }
     }
 }

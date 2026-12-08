@@ -180,6 +180,12 @@ impl DisplayConfig {
         let current_conf = self.ipc_outputs.lock().unwrap();
         let mut new_conf = HashMap::new();
         for requested_config in logical_monitor_configs {
+            if !requested_config.scale.is_finite() || requested_config.scale <= 0.0 {
+                return Err(zbus::fdo::Error::InvalidArgs(format!(
+                    "Invalid scale: {}",
+                    requested_config.scale
+                )));
+            }
             if requested_config.monitors.len() > 1 {
                 return Err(zbus::fdo::Error::Failed(
                     "Mirroring is not yet supported".to_owned(),

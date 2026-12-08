@@ -69,3 +69,11 @@ impl VBlankThrottle {
         false
     }
 }
+
+impl Drop for VBlankThrottle {
+    fn drop(&mut self) {
+        if let Some(token) = self.throttle_timer_token.take() {
+            self.event_loop.remove(token);
+        }
+    }
+}

@@ -426,6 +426,12 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             || !self.closing_windows.is_empty()
     }
 
+    pub fn has_moving_between_workspaces(&self) -> bool {
+        self.columns
+            .iter()
+            .any(Column::is_moving_between_workspaces)
+    }
+
     pub fn update_render_elements(&mut self, is_active: bool, layer: RenderLayer) {
         let view_pos = Point::from((self.view_pos(), 0.));
         let view_size = self.view_size;
@@ -1303,6 +1309,17 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
         column.update_window(window);
         self.data[col_idx].update(column);
+
+        let tile_layout_changed = column.tiles[tile_idx].check_and_update_committed_layout()
+            || prev_width != self.data[col_idx].width
+            || resize.is_some();
+
+        // Steady-state frame commits (video, scrolling, gaming) don't change tile size,
+        // min/max constraints, or sizing mode; skip expensive transaction + size recomputation.
+        if !tile_layout_changed {
+            return;
+        }
+
         column.update_tile_sizes(false);
 
         let offset = prev_width - self.data[col_idx].width;
@@ -3033,12 +3050,28 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
         let mut first = true;
 
+        // Cull columns that are far outside the visible horizontal viewport when not zoomed out
+        // in overview and not mid-animation. A generous logical margin preserves wide shadows,
+        // borders, focus rings, tab indicators, and CSD shadows without clipping.
+        const HORIZONTAL_CULL_MARGIN: f64 = 512.;
+        let cull_horizontally = layer.is_normal() && xray_pos.zoom >= 0.999;
+        let vis_min_x = -HORIZONTAL_CULL_MARGIN;
+        let vis_max_x = self.view_size.w + HORIZONTAL_CULL_MARGIN;
+
         // This matches self.tiles_with_render_positions().
         for (col, col_pos) in self.columns_with_render_positions() {
             // Skip columns belonging to a different render layer.
             if layer.is_normal() == col.is_moving_between_workspaces() {
                 first = false;
                 continue;
+            }
+
+            if cull_horizontally && !col.are_transitions_ongoing() {
+                let col_right = col_pos.x + col.width();
+                if col_right < vis_min_x || col_pos.x > vis_max_x {
+                    first = false;
+                    continue;
+                }
             }
 
             // Draw the tab indicator on top.
@@ -4229,7 +4262,13 @@ impl<W: LayoutElement> Column<W> {
 
     pub fn update_render_elements(&mut self, is_active: bool, view_rect: Rectangle<f64, Logical>) {
         let active_idx = self.active_tile_idx;
+        let is_tabbed = self.display_mode == ColumnDisplay::Tabbed;
         for (tile_idx, (tile, tile_off)) in self.tiles_mut().enumerate() {
+            // Skip hidden inactive tabs that aren't animating opacity.
+            if is_tabbed && tile_idx != active_idx && tile.alpha_animation.is_none() {
+                continue;
+            }
+
             let is_active = is_active && tile_idx == active_idx;
 
             let mut tile_view_rect = view_rect;

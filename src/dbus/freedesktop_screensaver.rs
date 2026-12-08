@@ -34,12 +34,23 @@ impl ScreenSaver {
             hdr.sender()
         );
 
+        if self.is_broken.load(Ordering::SeqCst) {
+            return Err(fdo::Error::Failed(String::from(
+                "ScreenSaver client monitor is unavailable",
+            )));
+        }
+
         let Some(name) = hdr.sender() else {
             return Err(fdo::Error::Failed(String::from("no sender")));
         };
         let name = OwnedUniqueName::from(name.to_owned());
 
         let mut inhibitors = self.inhibitors.lock().unwrap();
+        if inhibitors.len() >= 256 {
+            return Err(fdo::Error::LimitsExceeded(String::from(
+                "too many active ScreenSaver inhibitors",
+            )));
+        }
 
         let mut cookie = None;
         for _ in 0..3 {
@@ -60,19 +71,31 @@ impl ScreenSaver {
         cookie.ok_or_else(|| fdo::Error::Failed(String::from("no available cookie")))
     }
 
-    async fn un_inhibit(&mut self, cookie: u32) -> fdo::Result<()> {
+    async fn un_inhibit(
+        &mut self,
+        #[zbus(header)] hdr: Header<'_>,
+        cookie: u32,
+    ) -> fdo::Result<()> {
         trace!("fdo uninhibit, cookie: {cookie}");
+
+        let Some(sender) = hdr.sender() else {
+            return Err(fdo::Error::Failed(String::from("no sender")));
+        };
 
         let mut inhibitors = self.inhibitors.lock().unwrap();
 
-        if inhibitors.remove(&cookie).is_some() {
-            if inhibitors.is_empty() {
-                self.is_inhibited.store(false, Ordering::SeqCst);
+        match inhibitors.get(&cookie) {
+            Some(owner) if owner.as_str() == sender.as_str() => {
+                inhibitors.remove(&cookie);
+                if inhibitors.is_empty() {
+                    self.is_inhibited.store(false, Ordering::SeqCst);
+                }
+                Ok(())
             }
-
-            Ok(())
-        } else {
-            Err(fdo::Error::Failed(String::from("invalid cookie")))
+            Some(_) => Err(fdo::Error::AccessDenied(String::from(
+                "cookie belongs to another client",
+            ))),
+            None => Err(fdo::Error::Failed(String::from("invalid cookie"))),
         }
     }
 }
@@ -112,6 +135,12 @@ async fn monitor_disappeared_clients(
         let Some(name) = &**args.old_owner() else {
             continue;
         };
+
+        // Only react when a unique bus name itself disappears (client disconnected), not when a
+        // live client releases a well-known bus name.
+        if args.name().as_str() != name.as_str() {
+            continue;
+        }
 
         if args.new_owner().is_none() {
             trace!("fdo ScreenSaver client disappeared: {name}");

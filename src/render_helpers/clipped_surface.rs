@@ -110,18 +110,25 @@ impl<R: NiriRenderer> ClippedSurfaceRenderElement<R> {
         corner_radius: CornerRadius,
     ) -> bool {
         let elem_geo = elem.geometry(scale);
+        if elem_geo.is_empty() {
+            return false;
+        }
         let geo = geometry.to_physical_precise_round(scale);
 
-        if corner_radius == CornerRadius::default() {
-            !geo.contains_rect(elem_geo)
-        } else {
-            let corners = Self::rounded_corners(geometry, corner_radius);
-            let corners = corners
-                .into_iter()
-                .map(|rect| rect.to_physical_precise_up(scale));
-            let geo = Rectangle::subtract_rects_many([geo], corners);
-            !Rectangle::subtract_rects_many([elem_geo], geo).is_empty()
+        if !geo.contains_rect(elem_geo) {
+            return true;
         }
+
+        if corner_radius == CornerRadius::default() {
+            return false;
+        }
+
+        // elem_geo is contained within geo; it gets clipped iff it overlaps any rounded corner box.
+        let corners = Self::rounded_corners(geometry, corner_radius);
+        corners.into_iter().any(|rect| {
+            let corner = rect.to_physical_precise_up(scale);
+            !corner.is_empty() && elem_geo.overlaps(corner)
+        })
     }
 
     fn rounded_corners(
@@ -239,7 +246,7 @@ impl RenderElement<GlesRenderer> for ClippedSurfaceRenderElement<GlesRenderer> {
         cache: Option<&UserDataMap>,
     ) -> Result<(), GlesError> {
         frame.override_default_tex_program(self.program.clone(), self.compute_uniforms());
-        RenderElement::<GlesRenderer>::draw(
+        let rv = RenderElement::<GlesRenderer>::draw(
             &self.inner,
             frame,
             src,
@@ -247,9 +254,9 @@ impl RenderElement<GlesRenderer> for ClippedSurfaceRenderElement<GlesRenderer> {
             damage,
             opaque_regions,
             cache,
-        )?;
+        );
         frame.clear_tex_program_override();
-        Ok(())
+        rv
     }
 
     fn underlying_storage(&self, _renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
@@ -274,9 +281,9 @@ impl<'render> RenderElement<TtyRenderer<'render>>
         frame
             .as_gles_frame()
             .override_default_tex_program(self.program.clone(), self.compute_uniforms());
-        RenderElement::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache)?;
+        let rv = RenderElement::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache);
         frame.as_gles_frame().clear_tex_program_override();
-        Ok(())
+        rv
     }
 
     fn underlying_storage(

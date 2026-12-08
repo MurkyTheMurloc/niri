@@ -192,6 +192,7 @@ type MruTexture = TextureBuffer<GlesTexture>;
 struct TitleTexture {
     title: String,
     scale: f64,
+    max_width: i32,
     texture: Option<Option<MruTexture>>,
 }
 
@@ -327,11 +328,14 @@ impl Thumbnail {
         renderer: &mut GlesRenderer,
         mapped: &Mapped,
         scale: f64,
+        max_width: i32,
     ) -> Option<MruTexture> {
         with_toplevel_role(mapped.toplevel(), |role| {
-            role.title
-                .as_ref()
-                .and_then(|title| self.title_texture.borrow_mut().get(renderer, title, scale))
+            role.title.as_ref().and_then(|title| {
+                self.title_texture
+                    .borrow_mut()
+                    .get(renderer, title, scale, max_width)
+            })
         })
     }
 
@@ -454,7 +458,11 @@ impl Thumbnail {
         });
 
         let mut title_size = None;
-        let title_texture = self.title_texture(ctx.as_gles().renderer, mapped, scale);
+        // Clamp title texture width to physical preview width (+ small margin so overflow fade
+        // still triggers) instead of up to 16383 px for very long window titles.
+        let max_title_px = (to_physical_precise_round::<i32>(scale, preview_geo.size.w) + 16)
+            .clamp(64, 16383);
+        let title_texture = self.title_texture(ctx.as_gles().renderer, mapped, scale, max_title_px);
         let title_texture = title_texture.map(|texture| {
             let mut size = texture.logical_size();
             size.w = f64::min(size.w, preview_geo.size.w);
@@ -1634,15 +1642,22 @@ impl Inner {
 }
 
 impl TitleTexture {
-    fn get(&mut self, renderer: &mut GlesRenderer, title: &str, scale: f64) -> Option<MruTexture> {
-        if self.title != title || self.scale != scale {
+    fn get(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        title: &str,
+        scale: f64,
+        max_width: i32,
+    ) -> Option<MruTexture> {
+        if self.title != title || self.scale != scale || self.max_width != max_width {
             self.texture = None;
             self.title = title.to_owned();
             self.scale = scale;
+            self.max_width = max_width;
         }
 
         self.texture
-            .get_or_insert_with(|| generate_title_texture(renderer, title, scale).ok())
+            .get_or_insert_with(|| generate_title_texture(renderer, title, scale, max_width).ok())
             .clone()
     }
 
@@ -1659,6 +1674,7 @@ fn generate_title_texture(
     renderer: &mut GlesRenderer,
     title: &str,
     scale: f64,
+    max_width: i32,
 ) -> anyhow::Result<MruTexture> {
     let _span = tracy_client::span!("mru::generate_title_texture");
 
@@ -1679,7 +1695,7 @@ fn generate_title_texture(
     ensure!(width > 0 && height > 0);
 
     // Guard against overly long window titles.
-    let width = min(width, 16383);
+    let width = min(width, max_width);
     let height = min(height, 16383);
 
     let surface = ImageSurface::create(cairo::Format::ARgb32, width, height)?;

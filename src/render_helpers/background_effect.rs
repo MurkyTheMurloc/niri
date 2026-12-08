@@ -295,11 +295,31 @@ pub fn render_for_tile(
     push: &mut dyn FnMut(BackgroundEffectElement),
 ) {
     with_states(surface, |states| {
-        let background_effect = SurfaceBackgroundEffect::get(states);
-        let mut background_effect = background_effect.0.lock().unwrap();
-
         let blur_region = get_cached_blur_region(states);
         let has_blur_region = blur_region.as_ref().is_some_and(|r| !r.is_empty());
+
+        // Fast path: avoid allocating and locking a per-surface Mutex<BackgroundEffect> for
+        // surfaces that have never had an active background effect.
+        let wants_blur = if has_blur_region {
+            effect.blur != Some(false)
+        } else {
+            effect.blur == Some(true)
+        };
+        let wants_effect = !blur_config.off
+            && (wants_blur
+                || effect.xray == Some(true)
+                || effect.noise.is_some_and(|x| x > 0.)
+                || effect.saturation.is_some_and(|x| x != 1.));
+        let existing = states.data_map.get::<SurfaceBackgroundEffect>();
+        if !wants_effect && existing.is_none() {
+            return;
+        }
+
+        let background_effect = match existing {
+            Some(effect) => effect,
+            None => SurfaceBackgroundEffect::get(states),
+        };
+        let mut background_effect = background_effect.0.lock().unwrap();
 
         background_effect.update_config(blur_config);
         background_effect.update_render_elements(radius, effect, has_blur_region);

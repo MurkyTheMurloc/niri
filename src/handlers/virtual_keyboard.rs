@@ -61,6 +61,7 @@ impl VirtualKeyboardHandler for State {
                 keyboard.with_xkb_state(self, |mut context| {
                     context.set_modifier_mask(mods_depressed, mods_latched, mods_locked, group);
                 });
+                self.niri.keyboard_layout_dirty = true;
             }
             InputEvent::Special(VirtualKeyboardSpecialEvent::KeymapChanged { .. }) => {
                 // The new keymap will be activated by the next key or modifiers event.
@@ -146,6 +147,7 @@ impl State {
             event.time(),
             true,
         );
+        self.niri.keyboard_layout_dirty = true;
     }
 
     /// Activates the virtual keyboard's keymap on the current seat, unless it already is.
@@ -194,6 +196,7 @@ impl State {
             keymap,
             saved,
         });
+        self.niri.keyboard_layout_dirty = true;
         self.ipc_keyboard_layouts_changed();
     }
 
@@ -213,6 +216,9 @@ impl State {
                 .inspect_err(|err| warn!("error restoring configured keymap: {err:?}"))
                 .is_ok()
         });
+        if restored {
+            self.niri.keyboard_layout_dirty = true;
+        }
 
         if !restored {
             // Shouldn't happen unless there's an xkbcommon bug or configured_keymap somehow ends

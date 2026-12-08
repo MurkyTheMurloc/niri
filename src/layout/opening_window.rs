@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use anyhow::Context as _;
@@ -111,7 +110,7 @@ impl OpenAnimation {
                     Uniform::new("niri_clamped_progress", clamped_progress as f32),
                     Uniform::new("niri_random_seed", self.random_seed),
                 ]),
-                HashMap::from([(String::from("niri_tex"), texture.clone())]),
+                Some(Rc::from([("niri_tex", texture.clone())])),
                 Kind::Unspecified,
             )
             .with_location(area.loc);
